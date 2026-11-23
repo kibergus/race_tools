@@ -340,6 +340,12 @@ class LiveFeedbackController:
                     complete_events=comp_evs,
                     benchmark_store=engine.benchmark_store,
                     is_live=s.is_live,
+                    steering_deg=s.steering_deg,
+                    slide_fl_pct=s.slide_fl_pct,
+                    slide_fr_pct=s.slide_fr_pct,
+                    slide_rl_pct=s.slide_rl_pct,
+                    slide_rr_pct=s.slide_rr_pct,
+                    live_turn_deltas=engine.compute_live_turn_deltas(),
                 )
 
         for delta_s in cues_to_play:

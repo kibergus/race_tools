@@ -27,6 +27,8 @@ class TurnBenchmark:
     straight_speeds_ms: np.ndarray
     corner_dists_m: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     corner_speeds_ms: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    corner_times_s: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    straight_times_s: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,7 @@ class _ActiveCorner:
     t_start: float
     v_entry: float
     samples: List[Tuple[float, float]] = field(default_factory=list)
+    time_samples: List[Tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -84,6 +87,8 @@ class _ActiveStraight:
     v_exit: float
     samples: List[Tuple[float, float]]
     corner_samples: List[Tuple[float, float]] = field(default_factory=list)
+    time_samples: List[Tuple[float, float]] = field(default_factory=list)
+    corner_time_samples: List[Tuple[float, float]] = field(default_factory=list)
 
 
 class BenchmarkStore:
@@ -305,6 +310,30 @@ def estimate_straight_delta_s(
     return float(np.sum(0.5 * (inv_diff[:-1] + inv_diff[1:]) * np.diff(s_ref)))
 
 
+def _interp_segment_ref_time(
+    rel_m: float,
+    dists: np.ndarray,
+    times: np.ndarray,
+    speeds: np.ndarray,
+    seg_len: float,
+    total_time_s: float,
+) -> Optional[float]:
+    """Interpolate reference elapsed time (s) at segment distance `rel_m`."""
+    if dists.size >= 2 and times.size == dists.size:
+        return float(np.interp(rel_m, dists, times))
+    if dists.size >= 2 and speeds.size == dists.size:
+        ds = np.diff(dists)
+        v_mid = np.maximum(2.0, 0.5 * (speeds[:-1] + speeds[1:]))
+        cum_t = np.concatenate(([0.0], np.cumsum(ds / v_mid)))
+        if cum_t[-1] > 0.0 and total_time_s > 0.0:
+            cum_t *= total_time_s / cum_t[-1]
+        return float(np.interp(rel_m, dists, cum_t))
+    if seg_len > 0.0:
+        frac = max(0.0, min(seg_len, rel_m)) / seg_len
+        return float(frac * total_time_s)
+    return None
+
+
 class LiveFeedbackEngine:
     """Stateful turn-by-turn live telemetry tracker and time-loss estimator."""
 
@@ -403,6 +432,21 @@ class LiveFeedbackEngine:
             c_s_arr = np.zeros(0, dtype=np.float64)
             c_v_arr = np.zeros(0, dtype=np.float64)
 
+        if straight.time_samples and len(straight.time_samples) == len(straight.samples):
+            t_arr = np.array([pt[1] for pt in straight.time_samples], dtype=np.float64)
+        else:
+            t_arr = np.zeros(0, dtype=np.float64)
+
+        if (
+            straight.corner_time_samples
+            and len(straight.corner_time_samples) == len(straight.corner_samples)
+        ):
+            c_t_arr = np.array(
+                [pt[1] for pt in straight.corner_time_samples], dtype=np.float64
+            )
+        else:
+            c_t_arr = np.zeros(0, dtype=np.float64)
+
         candidate = TurnBenchmark(
             turn_index=turn.index,
             turn_name=turn.name,
@@ -415,6 +459,8 @@ class LiveFeedbackEngine:
             straight_speeds_ms=v_arr,
             corner_dists_m=c_s_arr,
             corner_speeds_ms=c_v_arr,
+            corner_times_s=c_t_arr,
+            straight_times_s=t_arr,
         )
         updated = self.benchmark_store.maybe_update(candidate)
         best = self.benchmark_store.get(turn.index)
@@ -484,9 +530,11 @@ class LiveFeedbackEngine:
             )
 
         corner_samples = list(corner.samples)
+        corner_time_samples = list(corner.time_samples)
         if turn.corner_length > 0.0:
             if not corner_samples or turn.corner_length > corner_samples[-1][0] + 1e-4:
                 corner_samples.append((turn.corner_length, v_cross))
+                corner_time_samples.append((turn.corner_length, corner_time_s))
 
         straight = _ActiveStraight(
             lap_num=corner.lap_num,
@@ -495,6 +543,8 @@ class LiveFeedbackEngine:
             v_exit=v_cross,
             samples=[(0.0, v_cross)],
             corner_samples=corner_samples,
+            time_samples=[(0.0, 0.0)],
+            corner_time_samples=corner_time_samples,
         )
         if turn.straight_length <= 0.0:
             complete_event = self._finalize_straight(turn, straight, t_cross, is_live)
@@ -612,6 +662,9 @@ class LiveFeedbackEngine:
                 straight = self._active_straights.pop(turn_idx, None)
                 if straight is not None:
                     straight.samples.append((turn.straight_length, v_cross))
+                    straight.time_samples.append(
+                        (turn.straight_length, max(0.0, t_cross - straight.t_exit))
+                    )
                     complete_events.append(
                         self._finalize_straight(turn, straight, t_cross, is_live)
                     )
@@ -624,6 +677,7 @@ class LiveFeedbackEngine:
                     t_start=t_cross,
                     v_entry=v_cross,
                     samples=[(0.0, v_cross)],
+                    time_samples=[(0.0, 0.0)],
                 )
             elif kind == 'corner_end':
                 corner = self._active_corners.pop(turn_idx, None)
@@ -641,6 +695,9 @@ class LiveFeedbackEngine:
             if 0.0 < rel_c < turn.corner_length:
                 if not corner.samples or rel_c > corner.samples[-1][0] + 1e-4:
                     corner.samples.append((rel_c, speed_val))
+                    corner.time_samples.append(
+                        (rel_c, max(0.0, time_s - corner.t_start))
+                    )
 
         for turn_idx, straight in list(self._active_straights.items()):
             turn = self.track.turns[turn_idx]
@@ -648,8 +705,59 @@ class LiveFeedbackEngine:
             if 0.0 < rel_s < turn.straight_length:
                 if not straight.samples or rel_s > straight.samples[-1][0] + 1e-4:
                     straight.samples.append((rel_s, speed_val))
+                    straight.time_samples.append(
+                        (rel_s, max(0.0, time_s - straight.t_exit))
+                    )
 
         self._prev_dist = curr_dist
         self._prev_time_s = time_s
         self._prev_speed_ms = speed_val
         return exit_events, complete_events
+
+    def compute_live_turn_deltas(self) -> Dict[int, float]:
+        """Compute live elapsed-time deltas (s) for active turns with benchmarks."""
+        if self._prev_dist is None or self._prev_time_s is None:
+            return {}
+        curr_dist = self._prev_dist
+        curr_t = self._prev_time_s
+        lap_len = self.track.lap_length
+        live: Dict[int, float] = {}
+
+        for turn_idx, corner in self._active_corners.items():
+            ref = self.benchmark_store.get(turn_idx)
+            if ref is None:
+                continue
+            turn = self.track.turns[turn_idx]
+            rel_c = (curr_dist - turn.corner_start) % lap_len
+            if 0.0 <= rel_c <= turn.corner_length:
+                ref_c = _interp_segment_ref_time(
+                    rel_c,
+                    ref.corner_dists_m,
+                    ref.corner_times_s,
+                    ref.corner_speeds_ms,
+                    turn.corner_length,
+                    ref.corner_time_s,
+                )
+                if ref_c is not None:
+                    live[turn_idx] = max(0.0, curr_t - corner.t_start) - ref_c
+
+        for turn_idx, straight in self._active_straights.items():
+            ref = self.benchmark_store.get(turn_idx)
+            if ref is None:
+                continue
+            turn = self.track.turns[turn_idx]
+            rel_s = (curr_dist - turn.corner_end) % lap_len
+            if 0.0 <= rel_s <= turn.straight_length:
+                ref_s = _interp_segment_ref_time(
+                    rel_s,
+                    ref.straight_dists_m,
+                    ref.straight_times_s,
+                    ref.straight_speeds_ms,
+                    turn.straight_length,
+                    ref.straight_time_s,
+                )
+                if ref_s is not None:
+                    elapsed_seg = straight.corner_time_s + max(0.0, curr_t - straight.t_exit)
+                    live[turn_idx] = elapsed_seg - (ref.corner_time_s + ref_s)
+
+        return live

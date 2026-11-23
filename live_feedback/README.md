@@ -29,13 +29,14 @@ Add a second `"http"` sink after your primary remote upload sink:
 `live_feedback` serves a transparent `1920x1080` HTML5 telemetry HUD at **`http://127.0.0.1:18922/overlay`** fed in real time via SSE (`/events`) from both the simulator vehicle stream and Tobii `tobii_gaze`:
 
 - **Gaze Reticle**: Calibrated 1:1 normalized screen gaze marker (disappears immediately on blink or tracking loss).
-- **Lap & All-Turns Timing Card**: Live lap time, best/last lap, delta vs. session best lap, and per-turn times (`LAST`, `BEST`, `DELTA`) for all turns on the track.
-- **Pedals Plot**: Unlabeled 5-second scrolling Throttle and Brake plot (`0–100%`).
-- **Full-Lap Speed Plot (`0 .. lap_length`, top)**: Unlabeled, legend-free full-lap speed trace (`x=0, y=0`) showing Current Lap vs. Best Lap ghost and per-turn Best Turn references with track turn labels.
+- **Lap & All-Turns Timing Card**: Unified `TURN / LAST / BEST / DELTA` table with `Lap` as the first row (showing `LAST`, `BEST`, and real-time live `DELTA`) followed by per-turn times and live active-turn deltas.
+- **Pedals & Steering Plot**: 5-second scrolling Throttle, Brake (`0–100%`), and Steering Wheel Angle (`±90°`, blue trace) plot with fixed per-second ticks (`0` to `-5`).
+- **Full-Lap Speed Plot (`0 .. lap_length`, top)**: Unlabeled, legend-free full-lap speed trace (`x=0, y=0`) with a smooth gradient-to-transparent upper background and contrasted turn bands showing Current Lap vs. Best Lap ghost and per-turn Best Turn references with track turn labels.
+- **Tyre Slide % (bottom-right)**: EMA-smoothed per-wheel `Slide Pct` (`FL/FR/RL/RR`) vertical bars with peak-hold ticks positioned outside the left and right tyres of the in-game tyre HUD.
 
 ### Setup Steps
 1. Start **`tobii`** (`python -m tobii.main`) and **`live_feedback`** (`python -m live_feedback.main`).
-   - You can open the live overlay in a browser via **`Preview Overlay`** or `http://127.0.0.1:18922/overlay` (query toggles: `units=kmh|mph`, `gaze=0|1`, `trail=0|1`).
+   - You can open the live overlay in a browser via **`Preview Overlay`** or `http://127.0.0.1:18922/overlay` (query toggles: `units=kmh|mph`, `gaze=0|1`, `trail=0|1`, `slide=0|1`).
 2. In **OBS Studio**:
    - Set **Base (Canvas)** and **Output (Scaled)** resolution to `1920x1080` (`60 FPS`).
    - Add **Game Capture** targeting `rFactor2.exe`.

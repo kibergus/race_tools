@@ -149,9 +149,12 @@ class OverlayStateHub:
         self._throttle_pct: float = 0.0
         self._brake_pct: float = 0.0
         self._clutch_pct: float = 0.0
+        self._steering_deg: Optional[float] = None
+        self._slide_pct: List[Optional[float]] = [None, None, None, None]
 
         self._segment: Optional[Dict[str, Any]] = None
         self._turn_deltas: Dict[str, float] = {}
+        self._live_turn_deltas: Dict[str, float] = {}
         self._turn_bests: Dict[str, float] = {}
         self._turn_times: Dict[str, Dict[str, Any]] = {}
 
@@ -257,8 +260,11 @@ class OverlayStateHub:
             self._curr_speed_kmh = 0.0
             self._curr_lap_time_s = None
             self._curr_lap_delta_s = None
+            self._steering_deg = None
+            self._slide_pct = [None, None, None, None]
             self._segment = None
             self._turn_deltas.clear()
+            self._live_turn_deltas.clear()
             self._turn_bests.clear()
             self._turn_times.clear()
             self._pending_bins.clear()
@@ -313,6 +319,7 @@ class OverlayStateHub:
             self._curr_lap_delta_s = None
             self._segment = None
             self._turn_deltas.clear()
+            self._live_turn_deltas.clear()
             self._turn_bests.clear()
             self._turn_times.clear()
             self._pending_bins.clear()
@@ -335,6 +342,27 @@ class OverlayStateHub:
             }
         else:
             gaze_obj = {'valid': False}
+
+        turn_deltas = dict(self._turn_deltas)
+        turn_times = {k: dict(v) for k, v in self._turn_times.items()}
+        for k, live_d in self._live_turn_deltas.items():
+            turn_deltas[k] = live_d
+            entry = turn_times.get(k)
+            if entry is not None:
+                entry['delta_s'] = round(live_d, 3)
+                entry['live'] = True
+            else:
+                turn_times[k] = {
+                    'last_s': None,
+                    'best_s': (
+                        round(self._turn_bests[k], 3)
+                        if k in self._turn_bests
+                        else None
+                    ),
+                    'delta_s': round(live_d, 3),
+                    'kind': 'live',
+                    'live': True,
+                }
 
         tick: Dict[str, Any] = {
             'type': 'tick',
@@ -370,9 +398,19 @@ class OverlayStateHub:
             'throttle': round(self._throttle_pct, 1),
             'brake': round(self._brake_pct, 1),
             'clutch': round(self._clutch_pct, 1),
+            'steering_deg': (
+                round(self._steering_deg, 2)
+                if self._steering_deg is not None
+                else None
+            ),
+            'slide_pct': (
+                [round(v, 1) if v is not None else None for v in self._slide_pct]
+                if any(v is not None for v in self._slide_pct)
+                else None
+            ),
             'segment': dict(self._segment) if self._segment is not None else None,
-            'turn_deltas': dict(self._turn_deltas),
-            'turn_times': {k: dict(v) for k, v in self._turn_times.items()},
+            'turn_deltas': turn_deltas,
+            'turn_times': turn_times,
             'gaze': gaze_obj,
         }
         self._pending_bins.clear()
@@ -435,7 +473,7 @@ class OverlayStateHub:
                 frac = float(b - start_b) / float(span)
                 v_interp = (
                     prev_v + frac * (spd_rounded - prev_v)
-                    if prev_v is not None and b > start_b
+                    if prev_v is not None and end_b > start_b
                     else spd_rounded
                 )
                 v_r = round(float(v_interp), 2)
@@ -444,7 +482,7 @@ class OverlayStateHub:
                 if elapsed_s is not None:
                     t_interp = (
                         prev_t + frac * (elapsed_s - prev_t)
-                        if prev_t is not None and b > start_b
+                        if prev_t is not None and end_b > start_b
                         else elapsed_s
                     )
                     self._curr_lap_elapsed[b] = float(t_interp)
@@ -478,6 +516,22 @@ class OverlayStateHub:
                 }
             )
 
+    def _interp_best_lap_time_locked(
+        self,
+        curr_dist_m: float,
+        lap_len: float,
+    ) -> Optional[float]:
+        if self._best_lap is None or self._grid_dists_m.size == 0:
+            return None
+        last_d = float(self._grid_dists_m[-1])
+        if curr_dist_m > last_d and lap_len > last_d:
+            t_last = float(self._best_lap.elapsed_s[-1])
+            frac = min(1.0, (curr_dist_m - last_d) / (lap_len - last_d))
+            return t_last + frac * (self._best_lap.lap_time_s - t_last)
+        return float(
+            np.interp(curr_dist_m, self._grid_dists_m, self._best_lap.elapsed_s)
+        )
+
     def on_vehicle_sample(
         self,
         time_s: float,
@@ -491,6 +545,12 @@ class OverlayStateHub:
         complete_events: List[TurnCompleteEvent],
         benchmark_store: Optional[BenchmarkStore],
         is_live: bool = True,
+        steering_deg: Optional[float] = None,
+        slide_fl_pct: Optional[float] = None,
+        slide_fr_pct: Optional[float] = None,
+        slide_rl_pct: Optional[float] = None,
+        slide_rr_pct: Optional[float] = None,
+        live_turn_deltas: Optional[Dict[int, float]] = None,
     ) -> None:
         """Ingest one vehicle telemetry step and broadcast throttled overlay updates."""
         now_mono = time.monotonic()
@@ -501,6 +561,19 @@ class OverlayStateHub:
                 self._brake_pct = max(0.0, min(100.0, float(brake_pct)))
             if clutch_pct is not None and math.isfinite(clutch_pct):
                 self._clutch_pct = max(0.0, min(100.0, float(clutch_pct)))
+            if steering_deg is not None and math.isfinite(steering_deg):
+                self._steering_deg = float(steering_deg)
+            for idx, sv in enumerate(
+                (slide_fl_pct, slide_fr_pct, slide_rl_pct, slide_rr_pct)
+            ):
+                if sv is not None and math.isfinite(sv):
+                    self._slide_pct[idx] = max(0.0, min(100.0, float(sv)))
+            if live_turn_deltas is not None:
+                self._live_turn_deltas = {
+                    str(k): round(float(v), 4)
+                    for k, v in live_turn_deltas.items()
+                    if math.isfinite(v)
+                }
 
             self._lap_num = max(1, int(lap_num))
             track = self._track
@@ -545,14 +618,34 @@ class OverlayStateHub:
                     if dt > 0.0:
                         step_m = (curr_dist_m - self._prev_dist) % lap_len
                         max_step = max(25.0, 0.4 * lap_len)
-                        if speed_val < 1.5 or dt > 2.0:
+                        if dt > 2.0:
                             self._lap_valid = False
                             self._lap_start_t = None
                             self._prev_dist = curr_dist_m
                             self._prev_time_s = time_s
                             self._prev_speed_ms = speed_val
                             self._prev_bin_idx = bin_idx
+                            self._curr_lap_time_s = None
                             self._curr_lap_delta_s = None
+                        elif speed_val < 1.5:
+                            self._lap_valid = False
+                            elapsed_now = (
+                                (time_s - self._lap_start_t)
+                                if self._lap_start_t is not None
+                                else None
+                            )
+                            self._curr_lap_time_s = elapsed_now
+                            ref_t = self._interp_best_lap_time_locked(
+                                curr_dist_m, lap_len
+                            )
+                            if elapsed_now is not None and ref_t is not None:
+                                self._curr_lap_delta_s = elapsed_now - ref_t
+                            else:
+                                self._curr_lap_delta_s = None
+                            self._prev_dist = curr_dist_m
+                            self._prev_time_s = time_s
+                            self._prev_speed_ms = speed_val
+                            self._prev_bin_idx = bin_idx
                         elif step_m > max_step:
                             if (lap_len - step_m) <= 2.0:
                                 self._prev_time_s = time_s
@@ -574,16 +667,19 @@ class OverlayStateHub:
                                 v_sf_kmh = (
                                     self._prev_speed_ms + alpha * (speed_val - self._prev_speed_ms)
                                 ) * 3.6
-                                if self._lap_valid and self._lap_start_t is not None:
+                                if self._lap_start_t is not None:
                                     end_time = t_sf - self._lap_start_t
-                                    if self._prev_bin_idx is not None:
-                                        self._record_bin_range_locked(
-                                            self._prev_bin_idx,
-                                            self._num_bins - 1,
-                                            v_sf_kmh,
-                                            end_time,
-                                        )
-                                    self._promote_completed_lap_locked(end_time)
+                                    if self._lap_valid:
+                                        if self._prev_bin_idx is not None:
+                                            self._record_bin_range_locked(
+                                                self._prev_bin_idx,
+                                                self._num_bins - 1,
+                                                v_sf_kmh,
+                                                end_time,
+                                            )
+                                        self._promote_completed_lap_locked(end_time)
+                                    elif end_time > 2.0:
+                                        self._last_lap_s = end_time
 
                                 self._curr_lap_speed = [None] * self._num_bins
                                 self._curr_lap_elapsed = [None] * self._num_bins
@@ -596,25 +692,27 @@ class OverlayStateHub:
 
                             elapsed_now = (
                                 (time_s - self._lap_start_t)
-                                if (self._lap_valid and self._lap_start_t is not None)
+                                if self._lap_start_t is not None
                                 else None
                             )
                             self._curr_lap_time_s = elapsed_now
-                            start_b = (
-                                self._prev_bin_idx
-                                if self._prev_bin_idx is not None and bin_idx >= self._prev_bin_idx
-                                else bin_idx
-                            )
-                            self._record_bin_range_locked(start_b, bin_idx, speed_kmh, elapsed_now)
-
-                            if elapsed_now is not None and self._best_lap is not None:
-                                ref_t = float(
-                                    np.interp(
-                                        curr_dist_m,
-                                        self._grid_dists_m,
-                                        self._best_lap.elapsed_s,
+                            if self._lap_valid:
+                                start_b = (
+                                    self._prev_bin_idx
+                                    if (
+                                        self._prev_bin_idx is not None
+                                        and bin_idx >= self._prev_bin_idx
                                     )
+                                    else bin_idx
                                 )
+                                self._record_bin_range_locked(
+                                    start_b, bin_idx, speed_kmh, elapsed_now
+                                )
+
+                            ref_t = self._interp_best_lap_time_locked(
+                                curr_dist_m, lap_len
+                            )
+                            if elapsed_now is not None and ref_t is not None:
                                 self._curr_lap_delta_s = elapsed_now - ref_t
                             else:
                                 self._curr_lap_delta_s = None

@@ -45,6 +45,11 @@ class DecodedSample:
     throttle_pct: Optional[float] = None
     brake_pct: Optional[float] = None
     clutch_pct: Optional[float] = None
+    steering_deg: Optional[float] = None
+    slide_fl_pct: Optional[float] = None
+    slide_fr_pct: Optional[float] = None
+    slide_rl_pct: Optional[float] = None
+    slide_rr_pct: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +106,11 @@ class Brt1IncrementalDecoder:
         self._idx_throttle: Optional[int] = None
         self._idx_brake: Optional[int] = None
         self._idx_clutch: Optional[int] = None
+        self._idx_steering: Optional[int] = None
+        self._idx_slide_fl: Optional[int] = None
+        self._idx_slide_fr: Optional[int] = None
+        self._idx_slide_rl: Optional[int] = None
+        self._idx_slide_rr: Optional[int] = None
         self._idx_gaze_x: Optional[int] = None
         self._idx_gaze_y: Optional[int] = None
         self._idx_gaze_unfilt_x: Optional[int] = None
@@ -140,6 +150,18 @@ class Brt1IncrementalDecoder:
         self._idx_throttle = name_map.get('throttle')
         self._idx_brake = name_map.get('brake')
         self._idx_clutch = name_map.get('clutch')
+        self._idx_steering = next(
+            (
+                name_map[k]
+                for k in ('steering angle', 'steering', 'steering wheel angle (deg)')
+                if k in name_map
+            ),
+            None,
+        )
+        self._idx_slide_fl = name_map.get('slide pct fl')
+        self._idx_slide_fr = name_map.get('slide pct fr')
+        self._idx_slide_rl = name_map.get('slide pct rl')
+        self._idx_slide_rr = name_map.get('slide pct rr')
         self._idx_gaze_x = name_map.get('gaze x')
         self._idx_gaze_y = name_map.get('gaze y')
         self._idx_gaze_unfilt_x = name_map.get('gaze unfiltered x')
@@ -173,6 +195,11 @@ class Brt1IncrementalDecoder:
             throttle_pct=self._opt(self._idx_throttle),
             brake_pct=self._opt(self._idx_brake),
             clutch_pct=self._opt(self._idx_clutch),
+            steering_deg=self._opt(self._idx_steering),
+            slide_fl_pct=self._opt(self._idx_slide_fl),
+            slide_fr_pct=self._opt(self._idx_slide_fr),
+            slide_rl_pct=self._opt(self._idx_slide_rl),
+            slide_rr_pct=self._opt(self._idx_slide_rr),
         )
 
     def _extract_gaze_sample(self, is_live: bool) -> Optional[DecodedGazeSample]:

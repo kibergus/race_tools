@@ -38,9 +38,14 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   const params = new URLSearchParams(window.location.search);
   const SHOW_GAZE = params.get("gaze") !== "0";
   const SHOW_TRAIL = params.get("trail") !== "0";
+  const SHOW_SLIDE = params.get("slide") !== "0";
   const USE_MPH = (params.get("units") || "kmh").toLowerCase() === "mph";
   const SPEED_MULT = USE_MPH ? 0.621371 : 1.0;
   const SPEED_UNIT = USE_MPH ? "mph" : "km/h";
+  const PEDAL_WINDOW_MS = 5000.0;
+  const PEDAL_WINDOW_S = 5;
+  const STEER_MAX_DEG = 90.0;
+  const SLIDE_SMOOTH_TAU_S = 0.14;
 
   const C = {
     panel: "rgba(24, 24, 37, 0.84)",
@@ -52,6 +57,7 @@ OVERLAY_HTML = '''<!DOCTYPE html>
     accent: "#89B4FA",
     green: "#A6E3A1",
     yellow: "#F9E2AF",
+    orange: "#FAB387",
     red: "#F38BA8",
     cyan: "#94E2D5",
     turnBand: "rgba(137, 180, 250, 0.09)"
@@ -76,6 +82,12 @@ OVERLAY_HTML = '''<!DOCTYPE html>
     throttle: 0,
     brake: 0,
     clutch: 0,
+    steeringDeg: null,
+    slidePct: null,
+    slideSmooth: [null, null, null, null],
+    slidePeak: [0, 0, 0, 0],
+    slidePeakT: [0, 0, 0, 0],
+    lastRenderMs: 0,
     segment: null,
     pedalHist: [],
     gazeValid: false,
@@ -97,6 +109,11 @@ OVERLAY_HTML = '''<!DOCTYPE html>
     state.lapDeltaS = null;
     state.bestLapS = null;
     state.lastLapS = null;
+    state.steeringDeg = null;
+    state.slidePct = null;
+    state.slideSmooth = [null, null, null, null];
+    state.slidePeak = [0, 0, 0, 0];
+    state.slidePeakT = [0, 0, 0, 0];
     state.segment = null;
   }
 
@@ -171,9 +188,29 @@ OVERLAY_HTML = '''<!DOCTYPE html>
       if (msg.throttle != null) state.throttle = clamp(msg.throttle, 0, 100);
       if (msg.brake != null) state.brake = clamp(msg.brake, 0, 100);
       if (msg.clutch != null) state.clutch = clamp(msg.clutch, 0, 100);
-      state.pedalHist.push({ t: now, thr: state.throttle, brk: state.brake });
-      while (state.pedalHist.length > 0 && now - state.pedalHist[0].t > 5500) {
+      if (msg.steering_deg !== undefined) {
+        state.steeringDeg = (msg.steering_deg != null && Number.isFinite(msg.steering_deg))
+          ? msg.steering_deg
+          : null;
+      }
+      state.pedalHist.push({
+        t: now,
+        thr: state.throttle,
+        brk: state.brake,
+        str: state.steeringDeg
+      });
+      while (state.pedalHist.length > 0 && now - state.pedalHist[0].t > PEDAL_WINDOW_MS + 500) {
         state.pedalHist.shift();
+      }
+      if (msg.slide_pct !== undefined) {
+        if (Array.isArray(msg.slide_pct) && msg.slide_pct.length === 4) {
+          state.slidePct = msg.slide_pct.map((v) =>
+            (v != null && Number.isFinite(v)) ? clamp(v, 0, 100) : null
+          );
+        } else {
+          state.slidePct = null;
+          state.slideSmooth = [null, null, null, null];
+        }
       }
 
       if (msg.segment !== undefined) state.segment = msg.segment;
@@ -222,7 +259,7 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   }
 
   function fmtLap(sec) {
-    if (sec == null || !Number.isFinite(sec)) return "--:--.---";
+    if (sec == null || !Number.isFinite(sec)) return "--";
     const mins = Math.floor(sec / 60);
     const rem = sec - mins * 60;
     const remStr = rem < 10 ? "0" + rem.toFixed(3) : rem.toFixed(3);
@@ -323,9 +360,9 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   }
 
   function drawTimingCard() {
-    const x = W - 460;
+    const x = W - 540;
     const y = 8;
-    const w = 452;
+    const w = 532;
     const track = state.track;
     const turns = track && Array.isArray(track.turns) ? track.turns : [];
     const lapLen = track && track.lap_length > 0 ? track.lap_length : 0;
@@ -343,93 +380,80 @@ OVERLAY_HTML = '''<!DOCTYPE html>
       visibleTurns = turns.slice(start, start + maxVisible);
     }
 
-    const rowH = visibleTurns.length > 0
-      ? clamp(Math.floor(636 / visibleTurns.length), 20, 26)
-      : 24;
-    const fontPx = rowH >= 24 ? 15 : 13;
-    const h = visibleTurns.length > 0 ? 142 + visibleTurns.length * rowH + 12 : 158;
+    const totalRows = 1 + visibleTurns.length;
+    const rowH = clamp(Math.floor(740 / totalRows), 26, 36);
+    const fontPx = rowH >= 32 ? 21 : (rowH >= 28 ? 18 : 16);
+    const h = visibleTurns.length > 0
+      ? 48 + totalRows * rowH + 12
+      : 48 + rowH + 34;
     roundRect(x, y, w, h, 14, C.panel, C.panelBorder);
 
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
 
-    // Current Lap Time + Delta Pill
-    ctx.font = "700 40px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillStyle = C.text;
-    ctx.fillText(fmtLap(state.lapTimeS), x + 18, y + 14);
-
-    const dVal = state.lapDeltaS;
-    const dCol = deltaColor(dVal);
-    roundRect(x + w - 168, y + 17, 150, 38, 8, "rgba(17, 17, 27, 0.72)", dCol);
-    ctx.font = "700 24px 'Consolas', 'Segoe UI', monospace";
-    ctx.fillStyle = dCol;
-    ctx.textAlign = "center";
-    ctx.fillText(fmtDelta(dVal), x + w - 93, y + 24);
-    ctx.textAlign = "left";
-
-    // Proportional delta bar
-    const barX = x + 18;
-    const barY = y + 64;
-    const barW = w - 36;
-    const barH = 8;
-    roundRect(barX, barY, barW, barH, 4, C.surface, null);
-    const midX = barX + barW * 0.5;
-    if (dVal != null && Number.isFinite(dVal)) {
-      const frac = clamp(-dVal / 1.0, -1, 1);
-      const fillW = Math.abs(frac) * (barW * 0.5);
-      ctx.fillStyle = dVal <= 0 ? C.green : C.red;
-      if (frac >= 0) {
-        ctx.fillRect(midX, barY, fillW, barH);
-      } else {
-        ctx.fillRect(midX - fillW, barY, fillW, barH);
-      }
-    }
-    ctx.fillStyle = C.text;
-    ctx.fillRect(midX - 1, barY - 2, 2, barH + 4);
-
-    // Best / Last lap row
-    ctx.font = "600 16px 'Consolas', 'Segoe UI', monospace";
+    // Table Headers
+    ctx.font = "700 15px 'Segoe UI', sans-serif";
     ctx.fillStyle = C.muted;
-    ctx.fillText("BEST " + fmtLap(state.bestLapS), x + 18, y + 82);
+    ctx.fillText("TURN", x + 18, y + 12);
     ctx.textAlign = "right";
-    ctx.fillText("LAST " + fmtLap(state.lastLapS), x + w - 18, y + 82);
-    ctx.textAlign = "left";
+    ctx.fillText("LAST", x + 306, y + 12);
+    ctx.fillText("BEST", x + 416, y + 12);
+    ctx.fillText("DELTA", x + w - 18, y + 12);
 
-    // Divider
     ctx.strokeStyle = C.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(x + 16, y + 110);
-    ctx.lineTo(x + w - 16, y + 110);
+    ctx.moveTo(x + 16, y + 34);
+    ctx.lineTo(x + w - 16, y + 34);
     ctx.stroke();
-
-    if (visibleTurns.length === 0) {
-      ctx.font = "600 15px 'Segoe UI', sans-serif";
-      ctx.fillStyle = C.muted;
-      ctx.fillText(
-        track ? "No turn splits defined" : "Waiting for telemetry...",
-        x + 18,
-        y + 122
-      );
-      return;
-    }
-
-    // All-Turns Table Headers
-    ctx.font = "700 12px 'Segoe UI', sans-serif";
-    ctx.fillStyle = C.muted;
-    ctx.fillText("TURN", x + 18, y + 118);
-    ctx.textAlign = "right";
-    ctx.fillText("LAST", x + 264, y + 118);
-    ctx.fillText("BEST", x + 348, y + 118);
-    ctx.fillText("DELTA", x + w - 18, y + 118);
 
     const colName = "600 " + fontPx + "px 'Segoe UI', sans-serif";
     const colTime = "600 " + fontPx + "px 'Consolas', 'Segoe UI', monospace";
     const colDelta = "700 " + fontPx + "px 'Consolas', 'Segoe UI', monospace";
 
+    // Row 0: Lap summary with live real-time delta
+    const lapRowY = y + 40;
+    const lapTextY = lapRowY + Math.max(0, Math.floor((rowH - fontPx - 2) * 0.5));
+    ctx.font = colName;
+    ctx.fillStyle = C.text;
+    ctx.textAlign = "left";
+    ctx.fillText("Lap", x + 18, lapTextY);
+
+    ctx.font = colTime;
+    ctx.textAlign = "right";
+    ctx.fillStyle = state.lastLapS != null ? C.text : C.muted;
+    ctx.fillText(fmtLap(state.lastLapS), x + 306, lapTextY);
+
+    ctx.fillStyle = C.muted;
+    ctx.fillText(fmtLap(state.bestLapS), x + 416, lapTextY);
+
+    ctx.font = colDelta;
+    ctx.fillStyle = deltaColor(state.lapDeltaS);
+    ctx.fillText(fmtDelta(state.lapDeltaS), x + w - 18, lapTextY);
+
+    ctx.strokeStyle = C.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 16, lapRowY + rowH + 2);
+    ctx.lineTo(x + w - 16, lapRowY + rowH + 2);
+    ctx.stroke();
+
+    if (visibleTurns.length === 0) {
+      ctx.font = "600 16px 'Segoe UI', sans-serif";
+      ctx.fillStyle = C.muted;
+      ctx.textAlign = "left";
+      ctx.fillText(
+        track ? "No turn splits defined" : "Waiting for telemetry...",
+        x + 18,
+        lapRowY + rowH + 10
+      );
+      return;
+    }
+
+    const turnsStartY = lapRowY + rowH + 8;
     for (let i = 0; i < visibleTurns.length; i++) {
       const t = visibleTurns[i];
-      const ry = y + 140 + i * rowH;
+      const ry = turnsStartY + i * rowH;
       const textY = ry + Math.max(0, Math.floor((rowH - fontPx - 2) * 0.5));
       const active = isActiveTurn(t, state.distM, lapLen);
       if (active) {
@@ -458,15 +482,15 @@ OVERLAY_HTML = '''<!DOCTYPE html>
       ctx.font = colName;
       ctx.fillStyle = active ? C.accent : C.text;
       ctx.textAlign = "left";
-      ctx.fillText(fitText(formatTurnLabel(t), 160), x + 18, textY);
+      ctx.fillText(fitText(formatTurnLabel(t), 184), x + 18, textY);
 
       ctx.font = colTime;
       ctx.textAlign = "right";
       ctx.fillStyle = isPred ? C.cyan : (lastS != null ? C.text : C.muted);
-      ctx.fillText(fmtTurnSec(lastS, isPred), x + 264, textY);
+      ctx.fillText(fmtTurnSec(lastS, isPred), x + 306, textY);
 
       ctx.fillStyle = C.muted;
-      ctx.fillText(fmtTurnSec(bestS, false), x + 348, textY);
+      ctx.fillText(fmtTurnSec(bestS, false), x + 416, textY);
 
       ctx.font = colDelta;
       ctx.fillStyle = deltaColor(deltaS);
@@ -478,36 +502,67 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   function drawPedalsCard(now) {
     const x = 28;
     const y = H - 248;
-    const w = 330;
+    const w = 495;
     const h = 220;
     roundRect(x, y, w, h, 14, C.panel, C.panelBorder);
 
     const gx = x + 14;
     const gy = y + 14;
     const gw = w - 28;
-    const gh = h - 28;
+    const gh = h - 44;
     roundRect(gx, gy, gw, gh, 8, "rgba(17, 17, 27, 0.72)", C.grid);
 
-    ctx.strokeStyle = C.grid;
     ctx.lineWidth = 1;
     for (let f = 0.25; f < 1.0; f += 0.25) {
       const ly = gy + gh * f;
+      ctx.strokeStyle = Math.abs(f - 0.5) < 0.01 ? "rgba(205, 214, 244, 0.22)" : C.grid;
       ctx.beginPath();
       ctx.moveTo(gx, ly);
       ctx.lineTo(gx + gw, ly);
       ctx.stroke();
     }
 
+    // Fixed per-second vertical ticks and labels counting back from now (0 .. -5)
+    ctx.font = "600 12px 'Consolas', monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (let s = 0; s <= PEDAL_WINDOW_S; s++) {
+      const frac = 1.0 - s / PEDAL_WINDOW_S;
+      const tx = gx + frac * gw;
+      if (s > 0 && s < PEDAL_WINDOW_S) {
+        ctx.strokeStyle = C.grid;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx, gy);
+        ctx.lineTo(tx, gy + gh);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "rgba(205, 214, 244, 0.45)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, gy + gh);
+      ctx.lineTo(tx, gy + gh + 5);
+      ctx.stroke();
+      ctx.fillStyle = C.muted;
+      ctx.fillText(s === 0 ? "0" : ("-" + s), tx, gy + gh + 7);
+    }
+    ctx.textAlign = "left";
+
     const hist = state.pedalHist;
     if (hist.length >= 2) {
       const tMax = now;
-      const tMin = tMax - 5000.0;
+      const tMin = tMax - PEDAL_WINDOW_MS;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(gx, gy, gw, gh);
+      ctx.clip();
+
       const plotTrace = (key, color) => {
         ctx.beginPath();
         let started = false;
         for (let i = 0; i < hist.length; i++) {
           const pt = hist[i];
-          const px = gx + clamp((pt.t - tMin) / 5000.0, 0, 1) * gw;
+          const px = gx + ((pt.t - tMin) / PEDAL_WINDOW_MS) * gw;
           const py = gy + gh - (clamp(pt[key], 0, 100) / 100.0) * (gh - 8) - 4;
           if (!started) {
             ctx.moveTo(px, py);
@@ -520,8 +575,33 @@ OVERLAY_HTML = '''<!DOCTYPE html>
         ctx.lineWidth = 2.5;
         ctx.stroke();
       };
+
+      // Steering wheel position (centered at 0 deg, +/-90 deg full scale)
+      ctx.beginPath();
+      let steerStarted = false;
+      for (let i = 0; i < hist.length; i++) {
+        const pt = hist[i];
+        if (pt.str == null || !Number.isFinite(pt.str)) {
+          steerStarted = false;
+          continue;
+        }
+        const px = gx + ((pt.t - tMin) / PEDAL_WINDOW_MS) * gw;
+        const norm = clamp((pt.str + STEER_MAX_DEG) / (2.0 * STEER_MAX_DEG), 0, 1);
+        const py = gy + gh - norm * (gh - 8) - 4;
+        if (!steerStarted) {
+          ctx.moveTo(px, py);
+          steerStarted = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.strokeStyle = C.accent;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
       plotTrace("brk", C.red);
       plotTrace("thr", C.green);
+      ctx.restore();
     }
   }
 
@@ -540,12 +620,32 @@ OVERLAY_HTML = '''<!DOCTYPE html>
     return Math.ceil((maxV * SPEED_MULT) / 20.0) * 20.0;
   }
 
+  function makeSmoothFadeGradient(yTop, fadeHeight, r, g, b, maxAlpha) {
+    const grad = ctx.createLinearGradient(0, yTop, 0, yTop + fadeHeight);
+    const holdFrac = 0.35;
+    const steps = 12;
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      let alpha = maxAlpha;
+      if (u >= 1.0) {
+        alpha = 0.0;
+      } else if (u > holdFrac) {
+        const t = (u - holdFrac) / (1.0 - holdFrac);
+        const s = t * t * (3.0 - 2.0 * t);
+        alpha = maxAlpha * (1.0 - s);
+      }
+      grad.addColorStop(
+        u,
+        "rgba(" + r + "," + g + "," + b + "," + alpha.toFixed(4) + ")"
+      );
+    }
+    return grad;
+  }
+
   function drawSpeedSeries(arr, px, py, pw, ph, vMax, color, width, dashed) {
     if (!arr || arr.length < 2) return;
     const n = arr.length;
     ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
     if (dashed) ctx.setLineDash([9, 6]);
 
     ctx.beginPath();
@@ -566,6 +666,12 @@ OVERLAY_HTML = '''<!DOCTYPE html>
         ctx.lineTo(x, y);
       }
     }
+    ctx.strokeStyle = "rgba(17, 17, 27, 0.72)";
+    ctx.lineWidth = width + 2.4;
+    ctx.stroke();
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
     ctx.stroke();
     ctx.restore();
   }
@@ -573,26 +679,87 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   function drawSpeedPlot() {
     const px = 0;
     const py = 0;
-    const pw = W - 468;
-    const ph = 172;
+    const pw = W - 548;
+    const ph = 344;
+    const fadeH = ph * 0.5;
 
-    ctx.fillStyle = C.panel;
-    ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = C.panelBorder;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(px, py + ph);
-    ctx.lineTo(px + pw, py + ph);
-    ctx.lineTo(px + pw, py);
-    ctx.stroke();
+    // Pass 1: Straight background fading smoothly to transparent at 50% height
+    ctx.fillStyle = makeSmoothFadeGradient(py, fadeH, 14, 15, 24, 0.86);
+    ctx.fillRect(px, py, pw, fadeH);
 
     const track = state.track;
     const lapLen = track && track.lap_length > 0 ? track.lap_length : 1000.0;
     const vMax = computeMaxSpeed(lapLen);
 
-    // Y gridlines inside left edge
+    // Pass 2: High-contrast turn bands with identical fade profile
+    const turnSegs = [];
+    if (track && Array.isArray(track.turns)) {
+      const turnGrad = makeSmoothFadeGradient(py, fadeH, 60, 74, 114, 0.86);
+      for (let i = 0; i < track.turns.length; i++) {
+        const t = track.turns[i];
+        const cs = t.corner_start;
+        const ce = t.corner_end;
+        const rawSegs = ce >= cs ? [[cs, ce]] : [[cs, lapLen], [0, ce]];
+        const snappedSegs = [];
+        for (let s = 0; s < rawSegs.length; s++) {
+          const ix0 = clamp(Math.round(px + (rawSegs[s][0] / lapLen) * pw), px, px + pw);
+          const ix1 = clamp(
+            Math.max(ix0 + 2, Math.round(px + (rawSegs[s][1] / lapLen) * pw)),
+            px,
+            px + pw
+          );
+          const iw = ix1 - ix0;
+          if (iw > 0) {
+            ctx.clearRect(ix0, py, iw, fadeH);
+            ctx.fillStyle = turnGrad;
+            ctx.fillRect(ix0, py, iw, fadeH);
+            snappedSegs.push([ix0, ix1, iw]);
+          }
+        }
+        turnSegs.push({ turn: t, segs: snappedSegs });
+      }
+
+      // Pass 3: Turn vertical edge lines & top delta indicators
+      const edgeGrad = makeSmoothFadeGradient(py, fadeH, 137, 180, 250, 0.45);
+      for (let i = 0; i < turnSegs.length; i++) {
+        const entry = turnSegs[i];
+        const t = entry.turn;
+        const segs = entry.segs;
+        ctx.strokeStyle = edgeGrad;
+        ctx.lineWidth = 1;
+        for (let s = 0; s < segs.length; s++) {
+          const ix0 = segs[s][0];
+          const ix1 = segs[s][1];
+          ctx.beginPath();
+          ctx.moveTo(ix0 + 0.5, py);
+          ctx.lineTo(ix0 + 0.5, py + fadeH);
+          ctx.moveTo(ix1 - 0.5, py);
+          ctx.lineTo(ix1 - 0.5, py + fadeH);
+          ctx.stroke();
+        }
+        const tDelta = state.turnDeltas[String(t.index)];
+        if (tDelta != null && Number.isFinite(tDelta)) {
+          ctx.fillStyle = deltaColor(tDelta);
+          for (let s = 0; s < segs.length; s++) {
+            const ix0 = segs[s][0];
+            const iw = segs[s][2];
+            ctx.fillRect(ix0, py, Math.min(px + pw - ix0, Math.max(4, iw)), 3);
+          }
+        }
+      }
+    }
+
+    // Pass 4: Right border only (fades with background; no bottom border across track)
+    ctx.strokeStyle = makeSmoothFadeGradient(py, fadeH, 137, 180, 250, 0.30);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(px + pw, py);
+    ctx.lineTo(px + pw, py + fadeH);
+    ctx.stroke();
+
+    // Pass 5: Y gridlines inside left edge
     ctx.textBaseline = "top";
-    ctx.font = "600 13px 'Consolas', monospace";
+    ctx.font = "700 16px 'Consolas', monospace";
     ctx.textAlign = "left";
     for (let frac = 0.5; frac <= 1.001; frac += 0.5) {
       const gy = py + ph - frac * ph;
@@ -602,66 +769,51 @@ OVERLAY_HTML = '''<!DOCTYPE html>
       ctx.moveTo(px, gy);
       ctx.lineTo(px + pw, gy);
       ctx.stroke();
+      const ly = gy + (frac >= 0.99 ? 5 : -19);
+      const spdLbl = String(Math.round(vMax * frac));
+      ctx.strokeStyle = "rgba(17, 17, 27, 0.85)";
+      ctx.lineWidth = 3;
+      ctx.strokeText(spdLbl, px + 6, ly);
       ctx.fillStyle = C.muted;
-      const ly = gy + (frac >= 0.99 ? 4 : -15);
-      ctx.fillText(String(Math.round(vMax * frac)), px + 6, ly);
+      ctx.fillText(spdLbl, px + 6, ly);
     }
 
-    // Turn Bands & Delta Indicators
+    // Pass 6: Turn labels
     if (track && Array.isArray(track.turns)) {
-      for (let i = 0; i < track.turns.length; i++) {
-        const t = track.turns[i];
-        const cs = t.corner_start;
-        const ce = t.corner_end;
-        const segments = ce >= cs ? [[cs, ce]] : [[cs, lapLen], [0, ce]];
-        for (let s = 0; s < segments.length; s++) {
-          const sx0 = px + (segments[s][0] / lapLen) * pw;
-          const sx1 = px + (segments[s][1] / lapLen) * pw;
-          ctx.fillStyle = C.turnBand;
-          ctx.fillRect(sx0, py, Math.max(2, sx1 - sx0), ph);
-        }
-        const tDelta = state.turnDeltas[String(t.index)];
-        if (tDelta != null && Number.isFinite(tDelta)) {
-          ctx.fillStyle = deltaColor(tDelta);
-          ctx.fillRect(
-            px + (cs / lapLen) * pw,
-            py,
-            Math.max(4, (t.corner_length / lapLen) * pw),
-            3
-          );
-        }
-      }
-
       const orderedTurns = track.turns
         .slice()
         .sort((a, b) => a.corner_start - b.corner_start);
       const rowRightX = [-1e9, -1e9];
-      ctx.font = "700 12px 'Segoe UI', sans-serif";
+      ctx.font = "700 18px 'Segoe UI', sans-serif";
       for (let i = 0; i < orderedTurns.length; i++) {
         const t = orderedTurns[i];
         const rawX = px + (t.corner_start / lapLen) * pw + 4;
-        const labelX = rawX < 36 ? 36 : rawX;
+        const labelX = rawX < 48 ? 48 : rawX;
         const maxToEdge = px + pw - labelX - 4;
         if (maxToEdge < 16) continue;
         const fits0 = labelX >= rowRightX[0] + 6;
         const fits1 = labelX >= rowRightX[1] + 6;
         const rowIdx = fits0 ? 0 : (fits1 ? 1 : (rowRightX[0] <= rowRightX[1] ? 0 : 1));
         const labelTxt = fitText(formatTurnLabel(t), maxToEdge);
-        const ly = py + 4 + rowIdx * 14;
-        ctx.fillStyle = C.muted;
+        const ly = py + 5 + rowIdx * 22;
+        ctx.strokeStyle = "rgba(17, 17, 27, 0.85)";
+        ctx.lineWidth = 3;
+        ctx.strokeText(labelTxt, labelX, ly);
+        ctx.fillStyle = "#E6EDFF";
         ctx.fillText(labelTxt, labelX, ly);
         rowRightX[rowIdx] = labelX + ctx.measureText(labelTxt).width;
       }
     }
 
+    // Pass 7: Speed series over full ph height
     // 1. Best Turn Reference Trace
     drawSpeedSeries(state.bestTurnsSpeed, px, py, pw, ph, vMax, C.yellow, 2.2, false);
     // 2. Best Lap Ghost Trace
     drawSpeedSeries(state.bestLapSpeed, px, py, pw, ph, vMax, C.accent, 2.2, true);
-    // 3. CurrentTrace
+    // 3. Current Trace
     drawSpeedSeries(state.currLapSpeed, px, py, pw, ph, vMax, C.green, 3.0, false);
 
-    // Live Position Marker
+    // Pass 8: Live Position Marker
     if (state.distM != null && Number.isFinite(state.distM)) {
       const mx = px + clamp(state.distM / lapLen, 0, 1) * pw;
       const my = py + ph - clamp((state.speedKmh * SPEED_MULT) / vMax, 0, 1) * ph;
@@ -673,6 +825,89 @@ OVERLAY_HTML = '''<!DOCTYPE html>
       ctx.arc(mx, my, 4, 0, Math.PI * 2);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
+      ctx.strokeStyle = "rgba(17, 17, 27, 0.8)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+
+  function slideColor(pct) {
+    if (pct < 15) return C.cyan;
+    if (pct < 40) return C.yellow;
+    if (pct < 70) return C.orange;
+    return C.red;
+  }
+
+  function drawTyreSlide(now) {
+    if (!SHOW_SLIDE || !Array.isArray(state.slidePct)) return;
+    const dtS = state.lastRenderMs > 0
+      ? clamp((now - state.lastRenderMs) / 1000.0, 0, 0.2)
+      : 0;
+    const smoothAlpha = dtS > 0
+      ? (1.0 - Math.exp(-dtS / SLIDE_SMOOTH_TAU_S))
+      : 1.0;
+    const barW = 18;
+    const barH = 52;
+    const wheels = [
+      { barX: 1524, barY: 884 },
+      { barX: 1836, barY: 884 },
+      { barX: 1524, barY: 981 },
+      { barX: 1836, barY: 981 }
+    ];
+    for (let i = 0; i < 4; i++) {
+      const rawVal = state.slidePct[i];
+      if (rawVal == null || !Number.isFinite(rawVal)) {
+        state.slideSmooth[i] = null;
+        continue;
+      }
+      if (state.slideSmooth[i] == null) {
+        state.slideSmooth[i] = rawVal;
+      } else {
+        state.slideSmooth[i] += smoothAlpha * (rawVal - state.slideSmooth[i]);
+      }
+      const val = state.slideSmooth[i];
+      if (val >= state.slidePeak[i]) {
+        state.slidePeak[i] = val;
+        state.slidePeakT[i] = now;
+      } else if (now - state.slidePeakT[i] > 450) {
+        state.slidePeak[i] = Math.max(val, state.slidePeak[i] - dtS * 65.0);
+      }
+
+      const w = wheels[i];
+      roundRect(
+        w.barX,
+        w.barY,
+        barW,
+        barH,
+        4,
+        "rgba(49, 50, 68, 0.72)",
+        "rgba(205, 214, 244, 0.22)"
+      );
+      const col = slideColor(val);
+      const innerH = barH - 2;
+      const fillH = (val / 100.0) * innerH;
+      if (fillH > 0.5) {
+        roundRect(
+          w.barX + 1,
+          w.barY + barH - 1 - fillH,
+          barW - 2,
+          fillH,
+          2,
+          col,
+          null
+        );
+      }
+      if (state.slidePeak[i] > val + 2) {
+        const pFrac = clamp(state.slidePeak[i], 0, 100) / 100.0;
+        const peakY = w.barY + barH - 1 - pFrac * innerH;
+        ctx.fillStyle = slideColor(state.slidePeak[i]);
+        ctx.fillRect(
+          w.barX + 1,
+          Math.max(w.barY + 1, peakY - 1),
+          barW - 2,
+          2
+        );
+      }
     }
   }
 
@@ -693,7 +928,9 @@ OVERLAY_HTML = '''<!DOCTYPE html>
     drawSpeedPlot();
     drawTimingCard();
     drawPedalsCard(now);
+    drawTyreSlide(now);
     drawGaze(now);
+    state.lastRenderMs = now;
     requestAnimationFrame(render);
   }
 

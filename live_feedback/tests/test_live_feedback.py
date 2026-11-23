@@ -1006,7 +1006,22 @@ def test_overlay_http_sse_pedals_gaze_and_wraparound_turns() -> None:
             assert '"DELTA"' in html
             assert 'WAITING FOR TELEMETRY' not in html
             assert '"LAP "' not in html
-            assert 'Steering' not in html
+            assert 'steering_deg' in html
+            assert 'STEER_MAX_DEG = 90.0' in html
+            assert 'const w = 495;' in html
+            assert 'const ph = 344;' in html
+            assert 'makeSmoothFadeGradient' in html
+            assert 'drawTyreSlide' in html
+            assert 'slide_pct' in html
+            assert 'SLIDE_SMOOTH_TAU_S' in html
+            assert 'slideSmooth' in html
+            assert 'Math.round(val) + "%"' not in html
+            assert 'const w = 532;' in html
+            assert '"Lap"' in html
+            assert 'fmtLap(state.lapTimeS)' not in html
+            assert '"BEST "' not in html
+            assert '"LAST "' not in html
+            assert '700 18px' in html
             assert 'GEAR' not in html
             assert 'startDemoLoop' not in html
             assert 'Buckmore Park (DEMO)' not in html
@@ -1075,6 +1090,11 @@ def test_overlay_http_sse_pedals_gaze_and_wraparound_turns() -> None:
             {'name': 'Throttle', 'scale': 0.1},
             {'name': 'Brake', 'scale': 0.1},
             {'name': 'Clutch', 'scale': 0.1},
+            {'name': 'Steering Angle', 'scale': 0.05},
+            {'name': 'Slide Pct FL', 'scale': 0.1},
+            {'name': 'Slide Pct FR', 'scale': 0.1},
+            {'name': 'Slide Pct RL', 'scale': 0.1},
+            {'name': 'Slide Pct RR', 'scale': 0.1},
         ]
         veh_sc = [float(c['scale']) for c in veh_ch]
 
@@ -1092,8 +1112,10 @@ def test_overlay_http_sse_pedals_gaze_and_wraparound_turns() -> None:
             v = 22.0 if (lap_idx >= 2 and in_wrap_turn) else 19.0
             thr = 95.0 if s_lap < 880.0 else 0.0
             brk = 0.0 if s_lap < 880.0 else 72.5
+            steer = -35.5 if in_wrap_turn else 0.0
+            slides = [12.5, 18.0, 25.5, 42.0] if in_wrap_turn else [0.0, 0.0, 0.0, 0.0]
             x, z = _circle_xy_at_dist(s_lap, lap_len)
-            veh_rows.append([t_cur, x, z, v, thr, brk, 0.0])
+            veh_rows.append([t_cur, x, z, v, thr, brk, 0.0, steer] + slides)
             ds = v * dt
             s_cur += ds
             moved += ds
@@ -1160,6 +1182,24 @@ def test_overlay_http_sse_pedals_gaze_and_wraparound_turns() -> None:
         assert any(t['gaze'].get('valid') is True for t in ticks)
         assert ticks[-1]['gaze']['valid'] is False
         assert ticks[-1]['segment']['turn_name'] in ('Final Wrap', 'Hairpin')
+        assert all(isinstance(t.get('steering_deg'), float) for t in ticks)
+        assert any(math.isclose(t['steering_deg'], -35.5, abs_tol=0.1) for t in ticks)
+        assert any(math.isclose(t['steering_deg'], 0.0, abs_tol=0.1) for t in ticks)
+        assert all(
+            isinstance(t.get('slide_pct'), list) and len(t['slide_pct']) == 4
+            for t in ticks
+        )
+        assert any(
+            all(
+                math.isclose(a, b, abs_tol=0.15)
+                for a, b in zip(t['slide_pct'], [12.5, 18.0, 25.5, 42.0])
+            )
+            for t in ticks
+        )
+        assert any(
+            all(math.isclose(a, 0.0, abs_tol=0.15) for a in t['slide_pct'])
+            for t in ticks
+        )
         assert controller.snapshot().gaze_samples_received == 2
 
         last_tt = ticks[-1]['turn_times']
@@ -1174,6 +1214,10 @@ def test_overlay_http_sse_pedals_gaze_and_wraparound_turns() -> None:
         )
         assert any(
             t.get('turn_times', {}).get('1', {}).get('kind') == 'actual'
+            for t in ticks
+        )
+        assert any(
+            t.get('turn_times', {}).get('0', {}).get('live') is True
             for t in ticks
         )
 
@@ -1357,3 +1401,518 @@ def test_gaze_monocular_fallback_status_and_health() -> None:
             rebound.stop()
     finally:
         server.stop()
+
+
+def test_steering_channel_aliases_and_absent_steering() -> None:
+    from live_feedback.stream_server import Brt1IncrementalDecoder
+
+    origin = rfactor.get_track_origin('Rowrah')
+    track = parse_track_payload(_make_circle_track_payload(origin, lap_length=1000.0))
+
+    for col_name, expected_deg in (
+        ('Steering Angle', -42.5),
+        ('Steering', 27.25),
+        ('Steering Wheel Angle (deg)', 88.0),
+    ):
+        dec = Brt1IncrementalDecoder()
+        channels = [
+            {'name': 'Time', 'scale': 0.001},
+            {'name': 'Speed', 'scale': 0.01},
+            {'name': col_name, 'scale': 0.05},
+        ]
+        scales = [float(ch['scale']) for ch in channels]
+        blob = bytearray(_frame_brt1_chunk(0x01, b'BRT1'))
+        blob.extend(_encode_brt1_metadata({'Track name': 'Rowrah'}, channels))
+        blob.extend(_encode_brt1_baseline([0.0, 15.0, expected_deg]))
+        blob.extend(
+            _encode_brt1_delta_rows(
+                [0.0, 15.0, expected_deg],
+                [[0.02, 15.5, expected_deg + 1.0]],
+                scales,
+            )
+        )
+        blob.extend(_frame_brt1_chunk(0xFF, b''))
+        dec.feed(bytes(blob))
+        _meta, samples, eos = dec.pop_chunks()
+        assert eos is True
+        assert len(samples) == 2
+        assert samples[0].steering_deg == pytest.approx(expected_deg, abs=0.06)
+        assert samples[1].steering_deg == pytest.approx(expected_deg + 1.0, abs=0.06)
+
+    # Stream omitting steering yields steering_deg=None, and set_track clears prior value
+    dec_no_steer = Brt1IncrementalDecoder()
+    channels_no_steer = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'Speed', 'scale': 0.01},
+    ]
+    blob2 = bytearray(_frame_brt1_chunk(0x01, b'BRT1'))
+    blob2.extend(_encode_brt1_metadata({'Track name': 'Rowrah'}, channels_no_steer))
+    blob2.extend(_encode_brt1_baseline([0.0, 15.0]))
+    dec_no_steer.feed(bytes(blob2))
+    _meta2, samples2, _eos2 = dec_no_steer.pop_chunks()
+    assert len(samples2) == 1
+    assert samples2[0].steering_deg is None
+
+    hub = OverlayStateHub()
+    client_q, _init_raw = hub.register_client()
+    try:
+        hub.set_track(track)
+        with patch(
+            'live_feedback.overlay.time.monotonic',
+            side_effect=[100.0, 100.1, 100.2],
+        ):
+            hub.on_vehicle_sample(
+                time_s=0.1,
+                curr_dist_m=10.0,
+                speed_ms=15.0,
+                throttle_pct=80.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+                steering_deg=None,
+            )
+            hub.on_vehicle_sample(
+                time_s=0.2,
+                curr_dist_m=12.0,
+                speed_ms=15.5,
+                throttle_pct=85.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+                steering_deg=-18.5,
+            )
+            hub.set_track(track)
+            hub.on_vehicle_sample(
+                time_s=0.3,
+                curr_dist_m=14.0,
+                speed_ms=16.0,
+                throttle_pct=90.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+                steering_deg=None,
+            )
+
+        msgs: List[Dict[str, Any]] = []
+        while not client_q.empty():
+            raw = client_q.get_nowait()
+            if raw is not None:
+                msgs.append(json.loads(raw))
+        tick_msgs = [m for m in msgs if m['type'] == 'tick']
+        assert len(tick_msgs) == 3
+        assert tick_msgs[0]['steering_deg'] is None
+        assert tick_msgs[1]['steering_deg'] == pytest.approx(-18.5, abs=0.01)
+        assert tick_msgs[2]['steering_deg'] is None
+    finally:
+        hub.unregister_client(client_q)
+
+
+def test_slide_pct_decoding_clamping_and_reset() -> None:
+    from live_feedback.stream_server import Brt1IncrementalDecoder
+
+    origin = rfactor.get_track_origin('Rowrah')
+    track = parse_track_payload(_make_circle_track_payload(origin, lap_length=1000.0))
+
+    dec = Brt1IncrementalDecoder()
+    channels = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'Speed', 'scale': 0.01},
+        {'name': 'Slide Pct FL', 'scale': 0.1},
+        {'name': 'Slide Pct FR', 'scale': 0.1},
+        {'name': 'Slide Pct RL', 'scale': 0.1},
+        {'name': 'Slide Pct RR', 'scale': 0.1},
+    ]
+    scales = [float(ch['scale']) for ch in channels]
+    blob = bytearray(_frame_brt1_chunk(0x01, b'BRT1'))
+    blob.extend(_encode_brt1_metadata({'Track name': 'Rowrah'}, channels))
+    blob.extend(_encode_brt1_baseline([0.0, 18.0, 5.2, 12.8, 24.4, 67.1]))
+    blob.extend(
+        _encode_brt1_delta_rows(
+            [0.0, 18.0, 5.2, 12.8, 24.4, 67.1],
+            [[0.02, 18.5, 6.0, 14.0, 26.0, 70.0]],
+            scales,
+        )
+    )
+    blob.extend(_frame_brt1_chunk(0xFF, b''))
+    dec.feed(bytes(blob))
+    _meta, samples, eos = dec.pop_chunks()
+    assert eos is True
+    assert len(samples) == 2
+    assert samples[0].slide_fl_pct == pytest.approx(5.2, abs=0.11)
+    assert samples[0].slide_fr_pct == pytest.approx(12.8, abs=0.11)
+    assert samples[0].slide_rl_pct == pytest.approx(24.4, abs=0.11)
+    assert samples[0].slide_rr_pct == pytest.approx(67.1, abs=0.11)
+    assert samples[1].slide_rr_pct == pytest.approx(70.0, abs=0.11)
+
+    dec_absent = Brt1IncrementalDecoder()
+    channels_absent = [
+        {'name': 'Time', 'scale': 0.001},
+        {'name': 'Speed', 'scale': 0.01},
+    ]
+    blob_absent = bytearray(_frame_brt1_chunk(0x01, b'BRT1'))
+    blob_absent.extend(_encode_brt1_metadata({'Track name': 'Rowrah'}, channels_absent))
+    blob_absent.extend(_encode_brt1_baseline([0.0, 18.0]))
+    dec_absent.feed(bytes(blob_absent))
+    _m2, s2, _e2 = dec_absent.pop_chunks()
+    assert len(s2) == 1
+    assert s2[0].slide_fl_pct is None
+    assert s2[0].slide_fr_pct is None
+    assert s2[0].slide_rl_pct is None
+    assert s2[0].slide_rr_pct is None
+
+    hub = OverlayStateHub()
+    client_q, _init_raw = hub.register_client()
+    try:
+        hub.set_track(track)
+        with patch(
+            'live_feedback.overlay.time.monotonic',
+            side_effect=[100.0, 100.1, 100.2],
+        ):
+            hub.on_vehicle_sample(
+                time_s=0.1,
+                curr_dist_m=10.0,
+                speed_ms=15.0,
+                throttle_pct=80.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+            )
+            hub.on_vehicle_sample(
+                time_s=0.2,
+                curr_dist_m=12.0,
+                speed_ms=15.5,
+                throttle_pct=85.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+                slide_fl_pct=-5.0,
+                slide_fr_pct=42.34,
+                slide_rl_pct=115.0,
+                slide_rr_pct=None,
+            )
+            hub.set_track(track)
+            hub.on_vehicle_sample(
+                time_s=0.3,
+                curr_dist_m=14.0,
+                speed_ms=16.0,
+                throttle_pct=90.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=None,
+                is_live=True,
+            )
+
+        msgs: List[Dict[str, Any]] = []
+        while not client_q.empty():
+            raw = client_q.get_nowait()
+            if raw is not None:
+                msgs.append(json.loads(raw))
+        tick_msgs = [m for m in msgs if m['type'] == 'tick']
+        assert len(tick_msgs) == 3
+        assert tick_msgs[0]['slide_pct'] is None
+        assert tick_msgs[1]['slide_pct'] == [0.0, 42.3, 100.0, None]
+        assert tick_msgs[2]['slide_pct'] is None
+    finally:
+        hub.unregister_client(client_q)
+
+
+def test_live_turn_and_lap_deltas() -> None:
+    origin = rfactor.get_track_origin('Rowrah')
+    lap_len = 1000.0
+    track = parse_track_payload(_make_circle_track_payload(origin, lap_length=lap_len))
+    store = BenchmarkStore()
+    engine = LiveFeedbackEngine(track=track, origin=origin, benchmark_store=store)
+
+    def _step(t_s: float, dist_m: float, spd: float) -> Tuple[List[Any], List[Any]]:
+        x, z = _circle_xy_at_dist(dist_m % lap_len, lap_len)
+        return engine.process_sample(time_s=t_s, x=x, z=z, speed_ms=spd, is_live=True)
+
+    # Lap 1: baseline pass through Turn 1 (100..200m) + straight (200..450m) at 20 m/s
+    t_cur = 0.0
+    s_cur = 1.0
+    dt = 0.05
+    corner_live_l1: List[Dict[int, float]] = []
+    while s_cur <= 460.0:
+        _step(t_cur, s_cur, 20.0)
+        if 110.0 <= s_cur <= 440.0:
+            corner_live_l1.append(engine.compute_live_turn_deltas())
+        s_cur += 20.0 * dt
+        t_cur += dt
+    assert all(d == {} for d in corner_live_l1)
+    assert store.get(0) is not None
+
+    # Complete Lap 1 around the rest of the circle
+    while s_cur < lap_len:
+        _step(t_cur, s_cur, 20.0)
+        s_cur += 20.0 * dt
+        t_cur += dt
+
+    # Lap 2: slower pass (15 m/s in Turn 1 + straight) -> live delta > 0 and grows
+    s_cur -= lap_len
+    mid_corner_deltas: List[float] = []
+    mid_straight_deltas: List[float] = []
+    completed_t0 = False
+    while s_cur <= 460.0:
+        spd = 15.0 if 90.0 <= s_cur <= 455.0 else 20.0
+        _ev, cev = _step(t_cur, s_cur, spd)
+        live = engine.compute_live_turn_deltas()
+        if 125.0 <= s_cur <= 190.0 and 0 in live:
+            mid_corner_deltas.append(live[0])
+        if 220.0 <= s_cur <= 440.0 and 0 in live:
+            mid_straight_deltas.append(live[0])
+        if any(c.turn_index == 0 for c in cev):
+            completed_t0 = True
+            assert 0 not in live
+        s_cur += spd * dt
+        t_cur += dt
+    assert completed_t0 is True
+    assert len(mid_corner_deltas) >= 3
+    assert len(mid_straight_deltas) >= 5
+    assert mid_corner_deltas[0] > 0.0 and mid_corner_deltas[-1] > mid_corner_deltas[0]
+    assert mid_straight_deltas[-1] > mid_corner_deltas[-1]
+
+    while s_cur < lap_len:
+        _step(t_cur, s_cur, 20.0)
+        s_cur += 20.0 * dt
+        t_cur += dt
+
+    # Lap 3: faster pass (25 m/s) -> live delta < 0 mid-corner & mid-straight, then spin clears it
+    s_cur -= lap_len
+    fast_corner_deltas: List[float] = []
+    fast_straight_deltas: List[float] = []
+    while s_cur <= 260.0:
+        spd = 25.0 if 90.0 <= s_cur <= 260.0 else 20.0
+        _step(t_cur, s_cur, spd)
+        live = engine.compute_live_turn_deltas()
+        if 130.0 <= s_cur <= 190.0 and 0 in live:
+            fast_corner_deltas.append(live[0])
+        if 215.0 <= s_cur <= 255.0 and 0 in live:
+            fast_straight_deltas.append(live[0])
+        s_cur += spd * dt
+        t_cur += dt
+    assert len(fast_corner_deltas) >= 2 and all(d < 0.0 for d in fast_corner_deltas)
+    assert len(fast_straight_deltas) >= 2 and all(d < 0.0 for d in fast_straight_deltas)
+    assert fast_straight_deltas[-1] < fast_corner_deltas[-1]
+
+    # Spin (< 1.5 m/s) invalidates active pass and clears live turn deltas
+    _step(t_cur, s_cur + 0.5, 0.8)
+    assert engine.compute_live_turn_deltas() == {}
+
+    # OverlayStateHub: live lap delta across slow dip, dirty lap promotion guard, pause reset,
+    # and live turn delta overlay without clobbering committed turn_times.
+    hub = OverlayStateHub()
+    client_q, _init_raw = hub.register_client()
+    try:
+        hub.set_track(track)
+        with patch(
+            'live_feedback.overlay.time.monotonic',
+            side_effect=[float(i) for i in range(100, 300)],
+        ):
+            # Initial sample before S/F, then Lap 1 clean at 20 m/s (50.0s)
+            t_h = 0.0
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=990.0,
+                speed_ms=20.0,
+                throttle_pct=100.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=1,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+            )
+            t_h += 1.0
+            d_h = 10.0  # cross S/F -> t_sf = 0.5, start clean Lap 1
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=d_h,
+                speed_ms=20.0,
+                throttle_pct=100.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=2,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+            )
+            while d_h + 20.0 < lap_len:
+                d_h += 20.0
+                t_h += 1.0
+                hub.on_vehicle_sample(
+                    time_s=t_h,
+                    curr_dist_m=d_h,
+                    speed_ms=20.0,
+                    throttle_pct=100.0,
+                    brake_pct=0.0,
+                    clutch_pct=0.0,
+                    lap_num=2,
+                    exit_events=[],
+                    complete_events=[],
+                    benchmark_store=store,
+                    is_live=True,
+                )
+            # Cross S/F at 10m -> finishes clean 50.0s Lap 1 (t_sf = 50.5)
+            t_h += 1.0
+            d_h = 10.0
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=d_h,
+                speed_ms=20.0,
+                throttle_pct=100.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=3,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+            )
+
+            # Lap 2: slower up to 110m (6.0s vs 5.5s -> positive delta), then brief slow dip (<1.5 m/s)
+            for _ in range(5):
+                d_h += 18.0
+                t_h += 1.0
+                hub.on_vehicle_sample(
+                    time_s=t_h,
+                    curr_dist_m=d_h,
+                    speed_ms=18.0,
+                    throttle_pct=80.0,
+                    brake_pct=0.0,
+                    clutch_pct=0.0,
+                    lap_num=3,
+                    exit_events=[],
+                    complete_events=[],
+                    benchmark_store=store,
+                    is_live=True,
+                )
+            t_h += 0.5
+            d_h = 110.0
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=d_h,
+                speed_ms=18.0,
+                throttle_pct=80.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=3,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+                live_turn_deltas={0: -0.123},
+            )
+            t_h += 0.5
+            d_h = 110.5
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=d_h,
+                speed_ms=1.0,
+                throttle_pct=0.0,
+                brake_pct=50.0,
+                clutch_pct=0.0,
+                lap_num=3,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+                live_turn_deltas={},
+            )
+            # Cross S/F fast after dirty dip -> last_lap_s updates, best_lap_s stays 50.0s
+            while d_h + 33.0 < lap_len:
+                d_h += 33.0
+                t_h += 1.0
+                hub.on_vehicle_sample(
+                    time_s=t_h,
+                    curr_dist_m=d_h,
+                    speed_ms=33.0,
+                    throttle_pct=100.0,
+                    brake_pct=0.0,
+                    clutch_pct=0.0,
+                    lap_num=3,
+                    exit_events=[],
+                    complete_events=[],
+                    benchmark_store=store,
+                    is_live=True,
+                )
+            t_h += 1.0
+            d_h = 10.0
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=d_h,
+                speed_ms=33.0,
+                throttle_pct=100.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=4,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+            )
+            # Pause (dt > 2.0) clears lap_delta_s
+            t_h += 3.0
+            hub.on_vehicle_sample(
+                time_s=t_h,
+                curr_dist_m=30.0,
+                speed_ms=20.0,
+                throttle_pct=100.0,
+                brake_pct=0.0,
+                clutch_pct=0.0,
+                lap_num=4,
+                exit_events=[],
+                complete_events=[],
+                benchmark_store=store,
+                is_live=True,
+            )
+
+        msgs: List[Dict[str, Any]] = []
+        while not client_q.empty():
+            raw = client_q.get_nowait()
+            if raw is not None:
+                msgs.append(json.loads(raw))
+        ticks = [m for m in msgs if m['type'] == 'tick']
+        # After clean Lap 1 promoted, slower sample at 110m has positive lap_delta_s and live turn 0 delta
+        slow_idx = next(
+            i for i, m in enumerate(ticks)
+            if m.get('turn_times', {}).get('0', {}).get('live') is True
+        )
+        assert ticks[slow_idx]['best_lap_s'] == pytest.approx(50.0, abs=0.2)
+        assert (ticks[slow_idx]['lap_delta_s'] or 0.0) > 0.3
+        assert ticks[slow_idx]['turn_times']['0']['delta_s'] == pytest.approx(-0.123, abs=0.002)
+        # Brief slow dip right after still has numeric lap_delta_s and clears un-committed live turn 0
+        dip_tick = ticks[slow_idx + 1]
+        assert isinstance(dip_tick['lap_delta_s'], float)
+        assert '0' not in dip_tick['turn_times']
+        # Dirty fast lap completed at S/F updated last_lap_s without replacing 50.0s best_lap_s
+        pause_tick = ticks[-1]
+        assert pause_tick['best_lap_s'] == pytest.approx(50.0, abs=0.2)
+        assert (pause_tick['last_lap_s'] or 99.0) < 40.0
+        assert pause_tick['lap_delta_s'] is None
+    finally:
+        hub.unregister_client(client_q)
