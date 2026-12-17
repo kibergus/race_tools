@@ -128,7 +128,7 @@ add_executable(unit_tests
     src/mock_shared_memory.cpp
     src/mock_shared_memory.h
 )
-target_link_libraries(unit_tests PRIVATE brbrdaemon_core)
+target_link_libraries(unit_tests PRIVATE brbrdaemon_core ws2_32)
 
 if(MSVC)
     target_compile_options(brbrdaemon PRIVATE /W4 /EHsc /permissive-)

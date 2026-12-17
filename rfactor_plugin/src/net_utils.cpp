@@ -58,4 +58,61 @@ ServerAddressInfo ParseServerAddress(const std::string& address) {
   return info;
 }
 
+bool IsLocalhostAddress(const std::string& address) {
+  size_t start = 0;
+  while (start < address.size() &&
+         (address[start] == ' ' || address[start] == '\t' || address[start] == '\r' || address[start] == '\n')) {
+    ++start;
+  }
+  size_t end = address.size();
+  while (end > start &&
+         (address[end - 1] == ' ' || address[end - 1] == '\t' || address[end - 1] == '\r' || address[end - 1] == '\n')) {
+    --end;
+  }
+  if (start >= end) {
+    return false;
+  }
+
+  std::string s = address.substr(start, end - start);
+  auto toLowerAscii = [](std::string str) {
+    for (char& c : str) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return str;
+  };
+
+  std::string lower = toLowerAscii(s);
+  if (lower.rfind("http://", 0) == 0) {
+    s = s.substr(7);
+  } else if (lower.rfind("https://", 0) == 0) {
+    s = s.substr(8);
+  }
+
+  size_t slash = s.find('/');
+  if (slash != std::string::npos) {
+    s = s.substr(0, slash);
+  }
+
+  std::string host;
+  if (!s.empty() && s.front() == '[') {
+    size_t closeBracket = s.find(']');
+    if (closeBracket != std::string::npos) {
+      host = s.substr(1, closeBracket - 1);
+    } else {
+      host = s;
+    }
+  } else {
+    size_t firstColon = s.find(':');
+    size_t lastColon = s.rfind(':');
+    if (firstColon != std::string::npos && firstColon == lastColon) {
+      host = s.substr(0, lastColon);
+    } else {
+      host = s;
+    }
+  }
+
+  host = toLowerAscii(host);
+  return host == "localhost" || host == "127.0.0.1" || host == "::1" || host.rfind("127.", 0) == 0;
+}
+
 } // namespace race_tools

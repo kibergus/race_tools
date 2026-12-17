@@ -22,6 +22,7 @@
 #include <map>
 #include <limits>
 #include <algorithm>
+#include <chrono>
 
 namespace race_tools {
 
@@ -31,6 +32,12 @@ namespace race_tools {
 template <typename T>
 class SafeQueue : public std::enable_shared_from_this<SafeQueue<T>> {
 public:
+  enum class PopStatus {
+    Item,
+    Timeout,
+    Shutdown
+  };
+
   class Reader {
   public:
     Reader() : queue_(nullptr), readerId_(0) {}
@@ -71,6 +78,12 @@ public:
     bool Pop(T& out) {
       if (!queue_) return false;
       return queue_->PopInternal(readerId_, out);
+    }
+
+    // Timed blocking pop.
+    PopStatus PopFor(T& out, std::chrono::milliseconds timeout) {
+      if (!queue_) return PopStatus::Shutdown;
+      return queue_->PopForInternal(readerId_, out, timeout);
     }
 
     // Non-blocking pop. Returns true if an item was popped, false if empty or shutdown with no items.
@@ -207,6 +220,40 @@ private:
     it->second++;
     PruneLocked();
     return true;
+  }
+
+  PopStatus PopForInternal(size_t readerId, T& out, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, timeout, [this, readerId]() {
+      return HasItemsLocked(readerId) || shutdown_;
+    });
+
+    if (HasItemsLocked(readerId)) {
+      auto it = readerIndices_.find(readerId);
+      if (it == readerIndices_.end()) {
+        return PopStatus::Shutdown;
+      }
+
+      if (it->second < baseIndex_) {
+        it->second = baseIndex_;
+      }
+
+      if (it->second >= baseIndex_ + deque_.size()) {
+        return shutdown_ ? PopStatus::Shutdown : PopStatus::Timeout;
+      }
+
+      size_t localIndex = it->second - baseIndex_;
+      out = deque_[localIndex];
+      it->second++;
+      PruneLocked();
+      return PopStatus::Item;
+    }
+
+    if (shutdown_) {
+      return PopStatus::Shutdown;
+    }
+
+    return PopStatus::Timeout;
   }
 
   bool TryPopInternal(size_t readerId, T& out) {

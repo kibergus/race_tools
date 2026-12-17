@@ -22,6 +22,7 @@
 #include <map>
 #include <limits>
 #include <algorithm>
+#include <chrono>
 
 namespace race_tools {
 
@@ -29,6 +30,12 @@ namespace race_tools {
 template <typename T>
 class SafeQueue {
 public:
+  enum class PopStatus {
+    Item,
+    Timeout,
+    Shutdown
+  };
+
   class Reader {
   public:
     Reader(SafeQueue* queue) : queue_(queue) {
@@ -69,6 +76,12 @@ public:
       if (!queue_)
         return false;
       return queue_->Pop(readerId_, item);
+    }
+
+    PopStatus PopFor(T& item, std::chrono::milliseconds timeout) {
+      if (!queue_)
+        return PopStatus::Shutdown;
+      return queue_->PopFor(readerId_, item, timeout);
     }
 
   private:
@@ -144,6 +157,27 @@ private:
     readerIndices_[readerId]++;
     Prune();
     return true;
+  }
+
+  PopStatus PopFor(size_t readerId, T& item, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cond_.wait_for(lock, timeout, [this, readerId]() {
+      return HasItems(readerId) || shutdown_;
+    });
+
+    if (HasItems(readerId)) {
+      size_t localIndex = readerIndices_[readerId] - baseIndex_;
+      item = deque_[localIndex];
+      readerIndices_[readerId]++;
+      Prune();
+      return PopStatus::Item;
+    }
+
+    if (shutdown_) {
+      return PopStatus::Shutdown;
+    }
+
+    return PopStatus::Timeout;
   }
 
   bool HasItems(size_t readerId) const {

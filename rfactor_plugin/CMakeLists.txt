@@ -166,7 +166,7 @@ endif()
 
 target_link_libraries(BrBrDbTelemetry PRIVATE winhttp brotli_static)
 target_link_libraries(mock_runner PRIVATE winhttp brotli_static)
-target_link_libraries(unit_tests PRIVATE winhttp brotli_static)
+target_link_libraries(unit_tests PRIVATE winhttp brotli_static ws2_32)
 
 enable_testing()
 add_test(NAME unit_tests COMMAND unit_tests)

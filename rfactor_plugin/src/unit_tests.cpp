@@ -14,6 +14,8 @@
 // ==============================================================================
 
 #define _CRT_SECURE_NO_WARNINGS
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "math_utils.h"
 #include "net_utils.h"
 #include "config.h"
@@ -24,10 +26,17 @@
 #include <iostream>
 #include <cassert>
 #include <cmath>
+#include <cctype>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <cstring>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <map>
 
 using namespace race_tools;
 
@@ -1395,6 +1404,598 @@ void TestCameraTelemetryEndToEnd() {
   std::cout << "TestCameraTelemetryEndToEnd passed!" << std::endl;
 }
 
+struct RecordedHttpRequest {
+  std::string method;
+  std::string path;
+  std::map<std::string, std::string> headers;
+  size_t httpChunkCount = 0;
+  size_t compressedBytes = 0;
+  BrotliDecoderResult lastBrotliResult = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+  bool magicSeen = false;
+  bool eosSeen = false;
+  Brt1SessionMetadata metadata;
+  std::vector<std::unordered_map<std::string, double>> decodedSamples;
+  std::string brt1Error;
+  bool completed = false;
+};
+
+class LoopbackBrotliHttpServer {
+public:
+  explicit LoopbackBrotliHttpServer(std::map<size_t, int> statusOverrides = {})
+      : statusOverrides_(std::move(statusOverrides)) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+      throw std::runtime_error("WSAStartup failed");
+    }
+    wsaInitialized_ = true;
+
+    listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock_ == INVALID_SOCKET) {
+      throw std::runtime_error("socket() failed");
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+      closesocket(listenSock_);
+      listenSock_ = INVALID_SOCKET;
+      throw std::runtime_error("bind() failed");
+    }
+
+    int addrLen = sizeof(addr);
+    if (getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &addrLen) == SOCKET_ERROR) {
+      closesocket(listenSock_);
+      listenSock_ = INVALID_SOCKET;
+      throw std::runtime_error("getsockname() failed");
+    }
+    port_ = ntohs(addr.sin_port);
+
+    if (listen(listenSock_, SOMAXCONN) == SOCKET_ERROR) {
+      closesocket(listenSock_);
+      listenSock_ = INVALID_SOCKET;
+      throw std::runtime_error("listen() failed");
+    }
+
+    acceptThread_ = std::thread(&LoopbackBrotliHttpServer::AcceptLoop, this);
+  }
+
+  ~LoopbackBrotliHttpServer() {
+    Stop();
+    if (wsaInitialized_) {
+      WSACleanup();
+    }
+  }
+
+  void Stop() {
+    bool expected = false;
+    if (stopped_.compare_exchange_strong(expected, true)) {
+      if (listenSock_ != INVALID_SOCKET) {
+        closesocket(listenSock_);
+        listenSock_ = INVALID_SOCKET;
+      }
+      if (acceptThread_.joinable()) {
+        acceptThread_.join();
+      }
+    }
+  }
+
+  std::string BaseUrl() const {
+    return "http://127.0.0.1:" + std::to_string(port_);
+  }
+
+  bool WaitForDecodedSamples(size_t reqIndex, size_t minSamples, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&]() {
+      return reqIndex < requests_.size() && requests_[reqIndex].decodedSamples.size() >= minSamples;
+    });
+  }
+
+  bool WaitForCompletedRequests(size_t count, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&]() {
+      size_t completed = 0;
+      for (const auto& r : requests_) {
+        if (r.completed) {
+          ++completed;
+        }
+      }
+      return completed >= count;
+    });
+  }
+
+  std::vector<RecordedHttpRequest> SnapshotRequests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return requests_;
+  }
+
+private:
+  bool wsaInitialized_ = false;
+  SOCKET listenSock_ = INVALID_SOCKET;
+  uint16_t port_ = 0;
+  std::atomic<bool> stopped_{false};
+  std::map<size_t, int> statusOverrides_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<RecordedHttpRequest> requests_;
+  std::thread acceptThread_;
+
+  static std::string ToLowerAscii(std::string s) {
+    for (char& c : s) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+  }
+
+  static std::string TrimAscii(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+      ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+      --end;
+    }
+    return s.substr(start, end - start);
+  }
+
+  struct SocketReader {
+    SOCKET sock;
+    std::string buf;
+
+    bool FillMore() {
+      char tmp[4096];
+      int n = recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+      if (n <= 0) {
+        return false;
+      }
+      buf.append(tmp, static_cast<size_t>(n));
+      return true;
+    }
+
+    bool ReadUntil(const std::string& delim, std::string& out) {
+      for (;;) {
+        size_t pos = buf.find(delim);
+        if (pos != std::string::npos) {
+          size_t total = pos + delim.size();
+          out = buf.substr(0, total);
+          buf.erase(0, total);
+          return true;
+        }
+        if (!FillMore()) {
+          return false;
+        }
+      }
+    }
+
+    bool ReadExact(size_t count, std::string& out) {
+      while (buf.size() < count) {
+        if (!FillMore()) {
+          return false;
+        }
+      }
+      out = buf.substr(0, count);
+      buf.erase(0, count);
+      return true;
+    }
+  };
+
+  void AcceptLoop() {
+    while (!stopped_) {
+      SOCKET clientSock = accept(listenSock_, nullptr, nullptr);
+      if (clientSock == INVALID_SOCKET) {
+        break;
+      }
+      HandleClient(clientSock);
+      closesocket(clientSock);
+    }
+  }
+
+  void HandleClient(SOCKET clientSock) {
+    DWORD timeoutMs = 5000;
+    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+    SocketReader reader{clientSock, ""};
+    std::string headerBlock;
+    if (!reader.ReadUntil("\r\n\r\n", headerBlock)) {
+      return;
+    }
+
+    RecordedHttpRequest initReq;
+    size_t lineStart = 0;
+    bool firstLine = true;
+    while (lineStart < headerBlock.size()) {
+      size_t lineEnd = headerBlock.find("\r\n", lineStart);
+      if (lineEnd == std::string::npos) break;
+      std::string line = headerBlock.substr(lineStart, lineEnd - lineStart);
+      lineStart = lineEnd + 2;
+      if (line.empty()) break;
+
+      if (firstLine) {
+        firstLine = false;
+        std::istringstream iss(line);
+        iss >> initReq.method >> initReq.path;
+      } else {
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+          std::string name = ToLowerAscii(TrimAscii(line.substr(0, colon)));
+          std::string val = TrimAscii(line.substr(colon + 1));
+          initReq.headers[name] = val;
+        }
+      }
+    }
+
+    size_t reqIndex = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      reqIndex = requests_.size();
+      requests_.push_back(std::move(initReq));
+      cv_.notify_all();
+    }
+
+    BrotliDecoderState* dec = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    Brt1StreamDecoder brt1;
+
+    std::string te;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = requests_[reqIndex].headers.find("transfer-encoding");
+      if (it != requests_[reqIndex].headers.end()) {
+        te = ToLowerAscii(it->second);
+      }
+    }
+
+    if (te.find("chunked") != std::string::npos) {
+      for (;;) {
+        std::string sizeLine;
+        if (!reader.ReadUntil("\r\n", sizeLine)) {
+          break;
+        }
+        std::string sizeToken = TrimAscii(sizeLine);
+        size_t semi = sizeToken.find(';');
+        if (semi != std::string::npos) {
+          sizeToken = sizeToken.substr(0, semi);
+        }
+        if (sizeToken.empty()) {
+          continue;
+        }
+        size_t chunkSize = std::stoul(sizeToken, nullptr, 16);
+        if (chunkSize == 0) {
+          // Consume trailing headers until empty CRLF
+          for (;;) {
+            std::string trailer;
+            if (!reader.ReadUntil("\r\n", trailer) || trailer == "\r\n") {
+              break;
+            }
+          }
+          break;
+        }
+
+        std::string chunkData;
+        std::string crlf;
+        if (!reader.ReadExact(chunkSize, chunkData) || !reader.ReadExact(2, crlf)) {
+          break;
+        }
+
+        std::string decompressedBatch;
+        BrotliDecoderResult decResult = BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+        if (dec) {
+          const uint8_t* nextIn = reinterpret_cast<const uint8_t*>(chunkData.data());
+          size_t availIn = chunkData.size();
+          do {
+            uint8_t outBuf[8192];
+            uint8_t* nextOut = outBuf;
+            size_t availOut = sizeof(outBuf);
+            decResult = BrotliDecoderDecompressStream(
+                dec, &availIn, &nextIn, &availOut, &nextOut, nullptr);
+            size_t produced = sizeof(outBuf) - availOut;
+            if (produced > 0) {
+              decompressedBatch.append(reinterpret_cast<const char*>(outBuf), produced);
+            }
+          } while (availIn > 0 || decResult == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT);
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& req = requests_[reqIndex];
+        req.httpChunkCount++;
+        req.compressedBytes += chunkData.size();
+        req.lastBrotliResult = decResult;
+
+        if (!decompressedBatch.empty()) {
+          brt1.Feed(decompressedBatch);
+          std::unordered_map<std::string, double> record;
+          std::string err;
+          for (;;) {
+            auto step = brt1.Step(record, err);
+            if (step == Brt1StreamDecoder::StepResult::NeedMoreData) {
+              break;
+            }
+            if (step == Brt1StreamDecoder::StepResult::MagicReceived) {
+              req.magicSeen = true;
+            } else if (step == Brt1StreamDecoder::StepResult::MetadataReceived) {
+              req.metadata = brt1.GetMetadata();
+            } else if (step == Brt1StreamDecoder::StepResult::BaselineReceived ||
+                       step == Brt1StreamDecoder::StepResult::SampleDecoded) {
+              req.decodedSamples.push_back(record);
+            } else if (step == Brt1StreamDecoder::StepResult::EndOfStream) {
+              req.eosSeen = true;
+              break;
+            } else if (step == Brt1StreamDecoder::StepResult::Error) {
+              req.brt1Error = err;
+              break;
+            }
+          }
+        }
+        cv_.notify_all();
+      }
+    }
+
+    if (dec) {
+      BrotliDecoderDestroyInstance(dec);
+    }
+
+    int statusCode = 200;
+    auto ovIt = statusOverrides_.find(reqIndex);
+    if (ovIt != statusOverrides_.end()) {
+      statusCode = ovIt->second;
+    }
+
+    std::string resp = statusCode == 200
+        ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        : "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr";
+    send(clientSock, resp.data(), static_cast<int>(resp.size()), 0);
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      requests_[reqIndex].completed = true;
+      cv_.notify_all();
+    }
+  }
+};
+
+void TestHttpSinkFlushIntervalDefaults() {
+  assert(IsLocalhostAddress("http://127.0.0.1:18922"));
+  assert(IsLocalhostAddress("http://localhost:18922"));
+  assert(IsLocalhostAddress("http://[::1]:18922"));
+  assert(IsLocalhostAddress("127.0.0.1:18922/api/upload/stream"));
+  assert(IsLocalhostAddress("HTTP://LOCALHOST:8080"));
+  assert(!IsLocalhostAddress("https://brbrdb.brbrkitten.com"));
+  assert(!IsLocalhostAddress("http://example.com:8080"));
+  assert(!IsLocalhostAddress(""));
+
+  Logger logger;
+  std::atomic<int> activeUploads{0};
+
+  HttpSink remoteSink("https://brbrdb.brbrkitten.com", "", logger, activeUploads);
+  assert(remoteSink.GetFlushInterval() == std::chrono::milliseconds(50));
+
+  HttpSink localIpSink("http://127.0.0.1:18922", "", logger, activeUploads);
+  assert(localIpSink.GetFlushInterval() == std::chrono::milliseconds(10));
+
+  HttpSink localNameSink("http://localhost:18922", "", logger, activeUploads);
+  assert(localNameSink.GetFlushInterval() == std::chrono::milliseconds(10));
+
+  HttpSink localV6Sink("http://[::1]:18922", "", logger, activeUploads);
+  assert(localV6Sink.GetFlushInterval() == std::chrono::milliseconds(10));
+
+  HttpSink explicitLocalSink("http://127.0.0.1:18922", "", logger, activeUploads,
+                             std::chrono::minutes(10), std::chrono::minutes(10), 8,
+                             std::chrono::seconds(60), 3, std::chrono::milliseconds(50));
+  assert(explicitLocalSink.GetFlushInterval() == std::chrono::milliseconds(50));
+
+  std::cout << "TestHttpSinkFlushIntervalDefaults passed!" << std::endl;
+}
+
+void TestHttpSinkBrotliStreamingAndBuffering() {
+  LoopbackBrotliHttpServer server;
+  Logger logger;
+  std::atomic<int> activeUploads{0};
+
+  Sink::SessionMetadata meta;
+  meta.trackName = "Rowrah";
+  meta.driverName = "BrotliTester";
+  meta.date = "2026-12-17";
+  meta.time = "09:40:00";
+
+  std::vector<double> baseSample(61, 0.0);
+  baseSample[0] = 1778423400.0;
+  baseSample[1] = 10.0;
+  baseSample[2] = 20.0;
+  baseSample[3] = 25.0;
+
+  SafeQueue<Sink::Message> queue;
+  {
+    auto httpSink = std::make_unique<HttpSink>(
+        server.BaseUrl(), "test_key", logger, activeUploads,
+        std::chrono::minutes(10),
+        std::chrono::minutes(10),
+        8,
+        std::chrono::seconds(60),
+        3,
+        std::chrono::milliseconds(50));
+    SinkWorker worker(std::move(httpSink), queue.reader());
+
+    queue.Push(Sink::StartSession{std::chrono::system_clock::now(), "Tester", meta});
+
+    // Send 3 samples in an immediate burst (0 ms spacing) and wait WITHOUT EndSession.
+    // The 50 ms idle timeout in SinkWorker must flush them live.
+    for (int i = 0; i < 3; ++i) {
+      auto s = baseSample;
+      s[0] += i * 0.01;
+      s[1] += i * 0.5;
+      queue.Push(Sink::Line{"", false, s});
+    }
+
+    bool burstArrived = server.WaitForDecodedSamples(0, 3, std::chrono::milliseconds(1500));
+    assert(burstArrived);
+    (void)burstArrived;
+
+    auto midSnap = server.SnapshotRequests();
+    assert(midSnap.size() == 1);
+    assert(midSnap[0].headers["content-encoding"] == "br");
+    assert(midSnap[0].magicSeen);
+    assert(!midSnap[0].eosSeen);
+    // 1 chunk for magic+metadata + 1 coalesced chunk for the 3-sample burst (<= 2 total)
+    assert(midSnap[0].httpChunkCount <= 2);
+
+    // Send 10 more samples at 15 ms spacing (~150 ms) and verify live incremental arrival
+    for (int i = 3; i < 13; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      auto s = baseSample;
+      s[0] += i * 0.01;
+      s[1] += i * 0.5;
+      queue.Push(Sink::Line{"", false, s});
+    }
+
+    bool allArrived = server.WaitForDecodedSamples(0, 13, std::chrono::milliseconds(1500));
+    assert(allArrived);
+    (void)allArrived;
+
+    auto preEndSnap = server.SnapshotRequests();
+    assert(preEndSnap[0].decodedSamples.size() == 13);
+    assert(!preEndSnap[0].eosSeen);
+    // Buffering coalesces 13 samples into fewer HTTP chunks than 1 + 13 = 14
+    assert(preEndSnap[0].httpChunkCount < 10);
+
+    queue.Push(Sink::EndSession{});
+    queue.SignalShutdown();
+  }
+
+  assert(server.WaitForCompletedRequests(1, std::chrono::milliseconds(2000)));
+  auto reqs = server.SnapshotRequests();
+  assert(reqs.size() == 1);
+  assert(reqs[0].headers["content-encoding"] == "br");
+  assert(reqs[0].lastBrotliResult == BROTLI_DECODER_RESULT_SUCCESS);
+  assert(reqs[0].eosSeen);
+  assert(reqs[0].brt1Error.empty());
+  assert(reqs[0].metadata.trackName == "Rowrah");
+  assert(reqs[0].metadata.driverName == "BrotliTester");
+  assert(reqs[0].decodedSamples.size() == 13);
+  for (size_t i = 0; i < 13; ++i) {
+    assert(IsClose(reqs[0].decodedSamples[i]["x"], 10.0 + i * 0.5, 1e-3));
+  }
+
+  std::cout << "TestHttpSinkBrotliStreamingAndBuffering passed!" << std::endl;
+}
+
+void TestHttpSinkBrotliRolloverAndRetry() {
+  // Part A: Proactive rollover produces two independent valid Brotli streams
+  {
+    LoopbackBrotliHttpServer server;
+    Logger logger;
+    std::atomic<int> activeUploads{0};
+
+    Sink::SessionMetadata meta;
+    meta.trackName = "Silverstone";
+    meta.driverName = "RolloverTester";
+
+    std::vector<double> baseSample(61, 0.0);
+    baseSample[0] = 1778423400.0;
+    baseSample[1] = 1.0;
+
+    SafeQueue<Sink::Message> queue;
+    {
+      auto httpSink = std::make_unique<HttpSink>(
+          server.BaseUrl(), "key1", logger, activeUploads,
+          std::chrono::minutes(10),
+          std::chrono::minutes(10),
+          8,
+          std::chrono::seconds(1),
+          3,
+          std::chrono::milliseconds(20));
+      SinkWorker worker(std::move(httpSink), queue.reader());
+
+      queue.Push(Sink::StartSession{std::chrono::system_clock::now(), "Tester", meta});
+      for (int i = 0; i < 3; ++i) {
+        auto s = baseSample;
+        s[0] += i * 0.01;
+        s[1] += i;
+        queue.Push(Sink::Line{"", false, s});
+      }
+      assert(server.WaitForDecodedSamples(0, 3, std::chrono::milliseconds(1500)));
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+      for (int i = 3; i < 6; ++i) {
+        auto s = baseSample;
+        s[0] += i * 0.01;
+        s[1] += i;
+        queue.Push(Sink::Line{"", false, s});
+      }
+      queue.Push(Sink::EndSession{});
+      queue.SignalShutdown();
+    }
+
+    assert(server.WaitForCompletedRequests(2, std::chrono::milliseconds(2000)));
+    auto reqs = server.SnapshotRequests();
+    assert(reqs.size() == 2);
+    for (size_t r = 0; r < 2; ++r) {
+      assert(reqs[r].headers["content-encoding"] == "br");
+      assert(reqs[r].lastBrotliResult == BROTLI_DECODER_RESULT_SUCCESS);
+      assert(reqs[r].magicSeen);
+      assert(reqs[r].eosSeen);
+      assert(reqs[r].brt1Error.empty());
+    }
+    assert(reqs[0].decodedSamples.size() == 3);
+    assert(reqs[1].decodedSamples.size() == 3);
+    assert(IsClose(reqs[1].decodedSamples[0]["x"], 4.0, 1e-3));
+    assert(IsClose(reqs[1].decodedSamples[2]["x"], 6.0, 1e-3));
+  }
+
+  // Part B: EndSession retry on HTTP 500 produces a complete valid Brotli stream on retry
+  {
+    LoopbackBrotliHttpServer server({{0, 500}});
+    Logger logger;
+    std::atomic<int> activeUploads{0};
+
+    Sink::SessionMetadata meta;
+    meta.trackName = "Monza";
+    meta.driverName = "RetryTester";
+
+    std::vector<double> baseSample(61, 0.0);
+    baseSample[0] = 1778423400.0;
+    baseSample[1] = 100.0;
+
+    SafeQueue<Sink::Message> queue;
+    {
+      auto httpSink = std::make_unique<HttpSink>(
+          server.BaseUrl(), "key2", logger, activeUploads,
+          std::chrono::minutes(10),
+          std::chrono::minutes(10),
+          8,
+          std::chrono::seconds(60),
+          2,
+          std::chrono::milliseconds(20));
+      SinkWorker worker(std::move(httpSink), queue.reader());
+
+      queue.Push(Sink::StartSession{std::chrono::system_clock::now(), "Tester", meta});
+      for (int i = 0; i < 3; ++i) {
+        auto s = baseSample;
+        s[0] += i * 0.01;
+        s[1] += i * 2.0;
+        queue.Push(Sink::Line{"", false, s});
+      }
+      queue.Push(Sink::EndSession{});
+      queue.SignalShutdown();
+    }
+
+    assert(server.WaitForCompletedRequests(2, std::chrono::milliseconds(5000)));
+    auto reqs = server.SnapshotRequests();
+    assert(reqs.size() == 2);
+    assert(reqs[1].headers["content-encoding"] == "br");
+    assert(reqs[1].lastBrotliResult == BROTLI_DECODER_RESULT_SUCCESS);
+    assert(reqs[1].magicSeen);
+    assert(reqs[1].eosSeen);
+    assert(reqs[1].brt1Error.empty());
+    assert(reqs[1].decodedSamples.size() == 3);
+    assert(IsClose(reqs[1].decodedSamples[0]["x"], 100.0, 1e-3));
+    assert(IsClose(reqs[1].decodedSamples[2]["x"], 104.0, 1e-3));
+  }
+
+  std::cout << "TestHttpSinkBrotliRolloverAndRetry passed!" << std::endl;
+}
+
 int main() {
   try {
     std::cout << "Running unit tests for BRT1 Protocol..." << std::endl;
@@ -1402,6 +2003,9 @@ int main() {
     TestBrt1StreamRoundTrip();
     TestBrt1NaNAndKeyframeHandling();
     TestFileSinkBrotliBrt1();
+    TestHttpSinkFlushIntervalDefaults();
+    TestHttpSinkBrotliStreamingAndBuffering();
+    TestHttpSinkBrotliRolloverAndRetry();
     TestCommandSinkSignalling();
     std::cout << "Running unit tests for MatrixToQuaternion..." << std::endl;
     TestIdentityMatrix();

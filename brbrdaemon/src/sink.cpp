@@ -207,6 +207,8 @@ HttpSink::HttpSink(const std::string& serverAddress,
                    std::atomic<int>& activeUploads,
                    const HttpSinkOptions& options)
     : serverAddress_(serverAddress), apiKey_(apiKey), logger_(logger), activeUploads_(activeUploads),
+      flushInterval_(options.flushInterval.value_or(
+          IsLocalhostAddress(serverAddress) ? kDefaultLocalhostFlushInterval : kDefaultRemoteFlushInterval)),
       bufferDuration_(options.bufferDuration),
       backoff_(options.backoffWindow, options.maxBackoffAttempts),
       maxConnectionDuration_(options.maxConnectionDuration),
@@ -220,9 +222,10 @@ HttpSink::HttpSink(const std::string& serverAddress,
                    std::chrono::seconds backoffWindow,
                    int maxBackoffAttempts,
                    std::chrono::seconds maxConnectionDuration,
-                   int maxEndSessionRetries)
+                   int maxEndSessionRetries,
+                   std::optional<std::chrono::milliseconds> flushInterval)
     : HttpSink(serverAddress, apiKey, logger, activeUploads,
-               HttpSinkOptions{bufferDuration, backoffWindow, maxBackoffAttempts, maxConnectionDuration, maxEndSessionRetries}) {}
+               HttpSinkOptions{bufferDuration, backoffWindow, maxBackoffAttempts, maxConnectionDuration, maxEndSessionRetries, flushInterval}) {}
 
 HttpSink::~HttpSink() {
   Disconnect();
@@ -260,12 +263,8 @@ void HttpSink::operator()(const Line& line) {
   }
 
   auto now = std::chrono::steady_clock::now();
-  buffer_.push_back({now, line.values});
-  while (!buffer_.empty() && (now - buffer_.front().timestamp) > bufferDuration_) {
-    buffer_.pop_front();
-  }
 
-  // Check proactive rollover
+  // Check proactive rollover before pushing new sample so buffer_.clear() on success doesn't drop it
   if (connected_) {
     if (now - lastConnectTime_ >= maxConnectionDuration_) {
       logger_.Write("HttpSink - Proactively rolling over connection (active for " +
@@ -275,6 +274,11 @@ void HttpSink::operator()(const Line& line) {
         buffer_.clear();
       }
     }
+  }
+
+  buffer_.push_back({now, line.values});
+  while (!buffer_.empty() && (now - buffer_.front().timestamp) > bufferDuration_) {
+    buffer_.pop_front();
   }
 
   // Attempt reconnect if disconnected
@@ -288,8 +292,9 @@ void HttpSink::operator()(const Line& line) {
           if (buffer_.size() > 1) {
             for (size_t i = 0; i < buffer_.size() - 1; ++i) {
               std::string chunk = encoder_.EncodeSample(buffer_[i].values);
-              WriteChunk(chunk);
+              CompressAndSend(chunk.data(), chunk.size(), BROTLI_OPERATION_PROCESS);
             }
+            FlushBrotli();
           }
           backoff_.Reset();
         } catch (const std::exception& e) {
@@ -301,15 +306,48 @@ void HttpSink::operator()(const Line& line) {
     }
   }
 
-  // Write new sample immediately upon arrival.
+  // Feed new sample into Brotli stream and flush when the 50 ms window elapses.
   if (connected_ && !aborted_) {
     try {
+      auto sampleNow = std::chrono::steady_clock::now();
       std::string chunk = encoder_.EncodeSample(line.values);
-      WriteChunk(chunk);
+      CompressAndSend(chunk.data(), chunk.size(), BROTLI_OPERATION_PROCESS);
+      if (!hasUnflushedData_) {
+        hasUnflushedData_ = true;
+        firstUnflushedTime_ = sampleNow;
+      }
+      if (flushInterval_ <= std::chrono::milliseconds(0) ||
+          (sampleNow - firstUnflushedTime_) >= flushInterval_) {
+        FlushBrotli();
+      }
     } catch (const std::exception& e) {
       logger_.Write(std::string("HttpSink - Write error: ") + e.what());
       Disconnect();
     }
+  }
+}
+
+std::optional<std::chrono::milliseconds> HttpSink::GetFlushTimeout() const {
+  if (aborted_ || !connected_ || !hasUnflushedData_) {
+    return std::nullopt;
+  }
+  auto elapsed = std::chrono::steady_clock::now() - firstUnflushedTime_;
+  auto remaining = flushInterval_ - std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
+  if (remaining.count() <= 0) {
+    return std::chrono::milliseconds(0);
+  }
+  return remaining;
+}
+
+void HttpSink::OnFlushTimeout() {
+  if (aborted_ || !connected_ || !hasUnflushedData_) {
+    return;
+  }
+  try {
+    FlushBrotli();
+  } catch (const std::exception& e) {
+    logger_.Write(std::string("HttpSink - Flush error: ") + e.what());
+    Disconnect();
   }
 }
 
@@ -318,6 +356,10 @@ bool HttpSink::Finalize() {
 
   bool success = false;
   try {
+    std::string eos = encoder_.EncodeEOSChunk();
+    CompressAndSend(eos.data(), eos.size(), BROTLI_OPERATION_PROCESS);
+    CompressAndSend(nullptr, 0, BROTLI_OPERATION_FINISH);
+    hasUnflushedData_ = false;
     WriteFinalChunk();
 
     HINTERNET hReq = nullptr;
@@ -398,7 +440,7 @@ void HttpSink::operator()(const EndSession& end) {
         encoder_.ResetDeltaState();
         for (const auto& buffered : buffer_) {
           std::string chunk = encoder_.EncodeSample(buffered.values);
-          WriteChunk(chunk);
+          CompressAndSend(chunk.data(), chunk.size(), BROTLI_OPERATION_PROCESS);
         }
 
         if (Finalize()) {
@@ -464,8 +506,11 @@ bool HttpSink::Connect() {
         throw std::runtime_error("WinHttpOpenRequest failed (error code " + std::to_string(GetLastError()) + ")");
       }
 
-      // Add headers for Transfer-Encoding: chunked (binary stream)
-      std::wstring headers = L"Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n";
+      // Add headers for Transfer-Encoding: chunked (Brotli-compressed binary stream)
+      std::wstring headers =
+          L"Content-Type: application/octet-stream\r\n"
+          L"Content-Encoding: br\r\n"
+          L"Transfer-Encoding: chunked\r\n";
       if (!apiKey_.empty()) {
         headers += L"X-API-Key: " + Utf8ToWide(apiKey_) + L"\r\n";
       }
@@ -489,9 +534,26 @@ bool HttpSink::Connect() {
 
     logger_.Write("HttpSink - Connected to " + serverAddress_);
 
+    if (brotliState_) {
+      BrotliEncoderDestroyInstance(brotliState_);
+      brotliState_ = nullptr;
+    }
+    brotliState_ = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!brotliState_) {
+      throw std::runtime_error("BrotliEncoderCreateInstance failed");
+    }
+    BrotliEncoderSetParameter(brotliState_, BROTLI_PARAM_QUALITY, 4);
+    BrotliEncoderSetParameter(brotliState_, BROTLI_PARAM_LGWIN, 22);
+    BrotliEncoderSetParameter(brotliState_, BROTLI_PARAM_MODE, BROTLI_MODE_GENERIC);
+    pendingCompressed_.clear();
+    hasUnflushedData_ = false;
+
     // Stream initial BRT1 Magic and Metadata JSON chunks
-    WriteChunk(encoder_.EncodeMagicChunk());
-    WriteChunk(encoder_.EncodeMetadataChunk(metadata_));
+    std::string magic = encoder_.EncodeMagicChunk();
+    CompressAndSend(magic.data(), magic.size(), BROTLI_OPERATION_PROCESS);
+    std::string meta = encoder_.EncodeMetadataChunk(metadata_);
+    CompressAndSend(meta.data(), meta.size(), BROTLI_OPERATION_PROCESS);
+    FlushBrotli();
 
     return true;
   } catch (const std::exception& e) {
@@ -502,6 +564,13 @@ bool HttpSink::Connect() {
 }
 
 void HttpSink::Disconnect() {
+  if (brotliState_) {
+    BrotliEncoderDestroyInstance(brotliState_);
+    brotliState_ = nullptr;
+  }
+  pendingCompressed_.clear();
+  hasUnflushedData_ = false;
+
   std::lock_guard<std::mutex> lock(handleMutex_);
   if (hRequest_) {
     WinHttpCloseHandle(hRequest_);
@@ -519,6 +588,69 @@ void HttpSink::Disconnect() {
     connected_ = false;
     activeUploads_--;
   }
+}
+
+void HttpSink::CompressAndSend(const void* data, size_t size, int op) {
+  if (!brotliState_) {
+    throw std::runtime_error("HttpSink - Brotli encoder not initialized");
+  }
+
+  BrotliEncoderOperation brotliOp = static_cast<BrotliEncoderOperation>(op);
+  if (size == 0 && brotliOp == BROTLI_OPERATION_PROCESS) {
+    return;
+  }
+
+  const uint8_t* next_in = static_cast<const uint8_t*>(data);
+  size_t available_in = size;
+
+  bool firstIteration = true;
+  while (firstIteration || available_in > 0 || BrotliEncoderHasMoreOutput(brotliState_) ||
+         (brotliOp == BROTLI_OPERATION_FINISH && !BrotliEncoderIsFinished(brotliState_))) {
+    firstIteration = false;
+    uint8_t outBuf[8192];
+    uint8_t* next_out = outBuf;
+    size_t available_out = sizeof(outBuf);
+
+    BROTLI_BOOL result = BrotliEncoderCompressStream(
+        brotliState_,
+        brotliOp,
+        &available_in,
+        &next_in,
+        &available_out,
+        &next_out,
+        nullptr);
+
+    if (!result) {
+      throw std::runtime_error("HttpSink - Brotli compression error");
+    }
+
+    size_t bytesProduced = sizeof(outBuf) - available_out;
+    if (bytesProduced > 0) {
+      pendingCompressed_.append(reinterpret_cast<const char*>(outBuf), bytesProduced);
+      if (pendingCompressed_.size() >= 16384) {
+        WriteChunk(pendingCompressed_);
+        pendingCompressed_.clear();
+      }
+    }
+
+    bool done = (available_in == 0 && !BrotliEncoderHasMoreOutput(brotliState_));
+    if (brotliOp == BROTLI_OPERATION_FINISH) {
+      done = done && (BrotliEncoderIsFinished(brotliState_) == BROTLI_TRUE);
+    }
+    if (done) {
+      break;
+    }
+  }
+
+  if (brotliOp != BROTLI_OPERATION_PROCESS && !pendingCompressed_.empty()) {
+    WriteChunk(pendingCompressed_);
+    pendingCompressed_.clear();
+  }
+}
+
+void HttpSink::FlushBrotli() {
+  CompressAndSend(nullptr, 0, BROTLI_OPERATION_FLUSH);
+  hasUnflushedData_ = false;
 }
 
 void HttpSink::WriteChunk(const std::string& data) {
@@ -797,9 +929,27 @@ SinkWorker::~SinkWorker() {
 
 void SinkWorker::WorkerThread() {
   Sink::Message msg;
-  while (active_ && reader_.Pop(msg)) {
+  while (active_) {
     try {
-      if (sink_) {
+      auto flushTimeout = sink_ ? sink_->GetFlushTimeout() : std::nullopt;
+      if (flushTimeout.has_value()) {
+        auto status = reader_.PopFor(msg, *flushTimeout);
+        if (status == SafeQueue<Sink::Message>::PopStatus::Shutdown) {
+          break;
+        }
+        if (status == SafeQueue<Sink::Message>::PopStatus::Timeout) {
+          if (active_ && sink_) {
+            sink_->OnFlushTimeout();
+          }
+          continue;
+        }
+      } else {
+        if (!reader_.Pop(msg)) {
+          break;
+        }
+      }
+
+      if (active_ && sink_) {
         std::visit(*sink_, msg);
       }
     } catch (const std::exception& e) {

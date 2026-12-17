@@ -31,4 +31,7 @@ struct ServerAddressInfo {
 // and returns host, port, and whether it uses HTTPS.
 ServerAddressInfo ParseServerAddress(const std::string& address);
 
+// Returns true if the server address targets a loopback/localhost host.
+bool IsLocalhostAddress(const std::string& address);
+
 } // namespace race_tools

@@ -40,6 +40,9 @@ std::string SanitizeFilename(const std::string& name);
 // using WinHttpCrackUrl, supporting HTTPS, custom ports, IPv6, and optional URL paths.
 ServerAddressInfo ParseServerAddress(const std::string& address);
 
+// Returns true if the server address targets a loopback/localhost host.
+bool IsLocalhostAddress(const std::string& address);
+
 // Validates that an API key does not contain CR/LF characters (prevents HTTP header injection)
 bool IsValidApiKey(const std::string& apiKey);
 

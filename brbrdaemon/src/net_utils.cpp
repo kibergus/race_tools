@@ -15,6 +15,7 @@
 
 #include "net_utils.h"
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 namespace race_tools {
@@ -131,6 +132,20 @@ ServerAddressInfo ParseServerAddress(const std::string& address) {
   }
 
   return info;
+}
+
+bool IsLocalhostAddress(const std::string& address) {
+  ServerAddressInfo info = ParseServerAddress(address);
+  std::wstring host = info.host;
+  if (host.size() >= 2 && host.front() == L'[' && host.back() == L']') {
+    host = host.substr(1, host.size() - 2);
+  }
+  for (wchar_t& wc : host) {
+    if (wc >= L'A' && wc <= L'Z') {
+      wc = static_cast<wchar_t>(wc - L'A' + L'a');
+    }
+  }
+  return host == L"localhost" || host == L"127.0.0.1" || host == L"::1" || host.rfind(L"127.", 0) == 0;
 }
 
 } // namespace race_tools

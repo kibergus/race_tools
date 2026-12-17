@@ -25,6 +25,7 @@
 #include <atomic>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <windows.h>
 #include <winhttp.h>
 #include "logger.h"
@@ -83,6 +84,9 @@ public:
 
   virtual void Abort() {}
 
+  virtual std::optional<std::chrono::milliseconds> GetFlushTimeout() const { return std::nullopt; }
+  virtual void OnFlushTimeout() {}
+
   virtual ~Sink() = default;
 };
 
@@ -112,18 +116,27 @@ private:
 
 class HttpSink : public Sink {
 public:
+  static constexpr std::chrono::milliseconds kDefaultRemoteFlushInterval{50};
+  static constexpr std::chrono::milliseconds kDefaultLocalhostFlushInterval{10};
+
   HttpSink(const std::string& serverAddress, const std::string& apiKey, Logger& logger, std::atomic<int>& activeUploads,
            std::chrono::seconds bufferDuration = std::chrono::minutes(30),
            std::chrono::seconds backoffWindow = std::chrono::minutes(10),
            int maxBackoffAttempts = 8,
            std::chrono::seconds maxConnectionDuration = std::chrono::seconds(60),
-           int maxEndSessionRetries = 10);
+           int maxEndSessionRetries = 10,
+           std::optional<std::chrono::milliseconds> flushInterval = std::nullopt);
+
+  std::chrono::milliseconds GetFlushInterval() const { return flushInterval_; }
 
   virtual void operator()(const StartSession& start) override;
   virtual void operator()(const Line& line) override;
   virtual void operator()(const EndSession& end) override;
 
   virtual void Abort() override;
+
+  virtual std::optional<std::chrono::milliseconds> GetFlushTimeout() const override;
+  virtual void OnFlushTimeout() override;
 
   virtual ~HttpSink() override;
 private:
@@ -142,6 +155,11 @@ private:
   // BRT1 stream encoder & metadata
   Brt1StreamEncoder encoder_;
   Brt1SessionMetadata metadata_;
+  ::BrotliEncoderStateStruct* brotliState_ = nullptr;
+  std::string pendingCompressed_;
+  std::chrono::milliseconds flushInterval_;
+  bool hasUnflushedData_ = false;
+  std::chrono::steady_clock::time_point firstUnflushedTime_{};
 
   // Telemetry buffer
   struct BufferedSample {
@@ -160,6 +178,8 @@ private:
   // Helpers
   bool Connect();
   void Disconnect();
+  void CompressAndSend(const void* data, size_t size, int op);
+  void FlushBrotli();
   void WriteChunk(const std::string& data);
   void WriteFinalChunk();
   bool Finalize();
