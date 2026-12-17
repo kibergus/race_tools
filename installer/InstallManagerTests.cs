@@ -60,6 +60,7 @@ namespace BrBrDbTelemetry
             RunTest("TestBrt1Encoder_CameraChannelScales", TestBrt1Encoder_CameraChannelScales);
             RunTest("TestInstallUpdatePreservesCustomSinks", TestInstallUpdatePreservesCustomSinks);
             RunTest("TestConfigHelperOptionalFieldsPreserved", TestConfigHelperOptionalFieldsPreserved);
+            LiveFeedbackTests.RunAll(RunTest, Assert);
 
             Console.WriteLine("==================================================");
             Console.WriteLine(string.Format("Tests run: {0}, Failed: {1}", testsRun, testsFailed));

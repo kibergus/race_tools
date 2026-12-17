@@ -1,6 +1,4 @@
-"""Self-contained HTML5 Canvas HUD overlay served at `/overlay` for OBS Studio."""
-
-OVERLAY_HTML = '''<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -285,10 +283,10 @@ OVERLAY_HTML = '''<!DOCTYPE html>
   function fitText(str, maxWidth) {
     if (ctx.measureText(str).width <= maxWidth) return str;
     let out = str;
-    while (out.length > 1 && ctx.measureText(out + "\u2026").width > maxWidth) {
+    while (out.length > 1 && ctx.measureText(out + "…").width > maxWidth) {
       out = out.slice(0, -1);
     }
-    return out + "\u2026";
+    return out + "…";
   }
 
   function isActiveTurn(t, distM, lapLen) {
@@ -940,4 +938,3 @@ OVERLAY_HTML = '''<!DOCTYPE html>
 </script>
 </body>
 </html>
-'''

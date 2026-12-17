@@ -19,9 +19,11 @@
 
   <ItemGroup>
     <Compile Remove="InstallManagerTests.cs" />
+    <Compile Remove="LiveFeedbackTests.cs" />
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="LiveFeedback\overlay.html" LogicalName="BrBrDbTelemetry.LiveFeedback.overlay.html" />
     <EmbeddedResource Include="..\rfactor_plugin\build\bin\Release\BrBrDbTelemetry64.dll" Link="BrBrDbTelemetry64.dll" Condition="Exists('..\rfactor_plugin\build\bin\Release\BrBrDbTelemetry64.dll')" />
     <EmbeddedResource Include="..\brbrdaemon\build\bin\Release\brbrdaemon.exe" Link="brbrdaemon.exe" Condition="Exists('..\brbrdaemon\build\bin\Release\brbrdaemon.exe')" />
     <EmbeddedResource Include="..\brbrdaemon\build\bin\Release\BrBrDbTelemetryAce.exe" Link="brbrdaemon.exe" Condition="!Exists('..\brbrdaemon\build\bin\Release\brbrdaemon.exe') And Exists('..\brbrdaemon\build\bin\Release\BrBrDbTelemetryAce.exe')" />

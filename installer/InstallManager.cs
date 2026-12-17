@@ -1766,6 +1766,189 @@ namespace BrBrDbTelemetry
                 return false;
             }
         }
+
+        public static bool IsLocalhostAddress(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+                return false;
+            string trimmed = url.Trim();
+            string candidate = (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                ? trimmed
+                : "http://" + trimmed;
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri))
+                return false;
+            if (uri.IsLoopback)
+                return true;
+            string host = (uri.Host ?? "").Trim('[', ']').ToLowerInvariant();
+            return host == "localhost" || host == "127.0.0.1" || host == "::1";
+        }
+
+        public static bool TryGetUrlPort(string url, out int port)
+        {
+            port = 0;
+            if (string.IsNullOrWhiteSpace(url))
+                return false;
+            string trimmed = url.Trim();
+            string candidate = (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                ? trimmed
+                : "http://" + trimmed;
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) || uri.Port <= 0)
+                return false;
+            port = uri.Port;
+            return true;
+        }
+
+        public static void ResolvePrimaryHttpSink(
+            IEnumerable<PluginConfig> configs,
+            out string serverUrl,
+            out string apiKey)
+        {
+            serverUrl = "https://brbrdb.brbrkitten.com";
+            apiKey = "";
+            if (configs == null)
+                return;
+
+            SinkConfig enabledMatch = null;
+            SinkConfig disabledMatch = null;
+            foreach (var cfg in configs)
+            {
+                if (cfg?.sinks == null)
+                    continue;
+                foreach (var sink in cfg.sinks)
+                {
+                    if (sink == null ||
+                        !string.Equals(sink.type, "http", StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrWhiteSpace(sink.server_address) ||
+                        IsLocalhostAddress(sink.server_address))
+                    {
+                        continue;
+                    }
+
+                    if (sink.enabled && enabledMatch == null)
+                        enabledMatch = sink;
+                    else if (!sink.enabled && disabledMatch == null)
+                        disabledMatch = sink;
+                }
+            }
+
+            SinkConfig chosen = enabledMatch ?? disabledMatch;
+            if (chosen != null)
+            {
+                serverUrl = chosen.server_address.Trim();
+                apiKey = chosen.api_key ?? "";
+            }
+        }
+
+        public static bool IsLiveFeedbackSink(SinkConfig sink, int port, int? previousPort = null)
+        {
+            if (sink == null ||
+                !string.Equals(sink.type, "http", StringComparison.OrdinalIgnoreCase) ||
+                !IsLocalhostAddress(sink.server_address))
+            {
+                return false;
+            }
+            if (!TryGetUrlPort(sink.server_address, out int sinkPort))
+                return false;
+            return sinkPort == port ||
+                   (previousPort.HasValue && sinkPort == previousPort.Value) ||
+                   sinkPort == 18922;
+        }
+
+        public static bool SyncLiveFeedbackSink(PluginConfig config, bool enabled, int port, int? previousPort = null)
+        {
+            if (config == null)
+                return false;
+            if (config.sinks == null)
+                config.sinks = new List<SinkConfig>();
+
+            SinkConfig match = null;
+            foreach (var sink in config.sinks)
+            {
+                if (IsLiveFeedbackSink(sink, port, previousPort))
+                {
+                    match = sink;
+                    break;
+                }
+            }
+
+            if (enabled)
+            {
+                string targetUrl = $"http://127.0.0.1:{port}";
+                ResolvePrimaryHttpSink(new[] { config }, out _, out string primaryApiKey);
+
+                if (match != null)
+                {
+                    bool changed = false;
+                    if (!match.enabled)
+                    {
+                        match.enabled = true;
+                        changed = true;
+                    }
+                    if (!string.Equals(match.server_address, targetUrl, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match.server_address = targetUrl;
+                        changed = true;
+                    }
+                    if (match.max_retries != 0)
+                    {
+                        match.max_retries = 0;
+                        changed = true;
+                    }
+                    if (match.buffer_duration_minutes != 0)
+                    {
+                        match.buffer_duration_minutes = 0;
+                        changed = true;
+                    }
+                    if (string.IsNullOrEmpty(match.api_key) && !string.IsNullOrEmpty(primaryApiKey))
+                    {
+                        match.api_key = primaryApiKey;
+                        changed = true;
+                    }
+                    return changed;
+                }
+
+                config.sinks.Add(new SinkConfig
+                {
+                    type = "http",
+                    enabled = true,
+                    server_address = targetUrl,
+                    api_key = primaryApiKey ?? "",
+                    max_retries = 0,
+                    buffer_duration_minutes = 0,
+                });
+                return true;
+            }
+            else
+            {
+                bool changed = false;
+                foreach (var sink in config.sinks)
+                {
+                    if (IsLiveFeedbackSink(sink, port, previousPort) && sink.enabled)
+                    {
+                        sink.enabled = false;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+        }
+
+        public static bool SyncLiveFeedbackSinkOnDisk(string configPath, bool enabled, int port, int? previousPort = null)
+        {
+            if (string.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
+                return false;
+
+            string json = File.ReadAllText(configPath, Encoding.UTF8);
+            var cfg = ConfigHelper.Deserialize(json);
+            if (!SyncLiveFeedbackSink(cfg, enabled, port, previousPort))
+                return false;
+
+            string serialized = ConfigHelper.Serialize(cfg);
+            File.WriteAllText(configPath, serialized, Encoding.UTF8);
+            return true;
+        }
     }
 }
 

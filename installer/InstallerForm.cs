@@ -8,7 +8,7 @@ using System.Text;
 
 namespace BrBrDbTelemetry
 {
-    public class InstallerForm : Form
+    public partial class InstallerForm : Form
     {
         // Styling Palette (Catppuccin Mocha-inspired premium dark theme)
         private static readonly Color ColorBg = Color.FromArgb(17, 17, 27);
@@ -185,6 +185,7 @@ namespace BrBrDbTelemetry
             InitializeWindowChrome();
             InitializeSidebar();
             InitializeContentArea();
+            InitializeLiveFeedbackMode();
 
             // Auto-detect rFactor 2 path and initialize daemon paths
             rf2Path = InstallManager.DetectRFactor2Path();
@@ -196,6 +197,7 @@ namespace BrBrDbTelemetry
         {
             base.OnLoad(e);
             RefreshInstallationState();
+            StartLiveFeedbackIfEnabled();
 
             timerDaemonCheck = new System.Windows.Forms.Timer();
             timerDaemonCheck.Interval = 1500;
@@ -211,6 +213,7 @@ namespace BrBrDbTelemetry
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            ShutdownLiveFeedback();
             timerDaemonCheck?.Stop();
             timerDaemonCheck?.Dispose();
             base.OnFormClosing(e);
@@ -282,6 +285,7 @@ namespace BrBrDbTelemetry
             btnMinimize.Click += (s, e) => this.WindowState = FormWindowState.Minimized;
 
             pnlTitleBar.Controls.Add(lblTitle);
+            InitializeHeaderModeSelector();
             pnlTitleBar.Controls.Add(btnMinimize);
             pnlTitleBar.Controls.Add(btnClose);
             this.Controls.Add(pnlTitleBar);
@@ -1917,6 +1921,7 @@ namespace BrBrDbTelemetry
 
                     RefreshSinksList();
                     RefreshOverridesList();
+                    RefreshLiveFeedbackServerFromConfigs();
                 }
                 catch (Exception ex)
                 {
@@ -2110,6 +2115,7 @@ namespace BrBrDbTelemetry
                         txtTelemetryPathInstall.Text.Trim(),
                         enableAutostart: true
                     );
+                    SyncLiveFeedbackSinksIfEnabled();
 
                     string simName = InstallManager.GetSimulatorDisplayName(selectedSimulator);
                     MessageBox.Show(simName + " telemetry daemon installed, configured, and started!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -2141,6 +2147,7 @@ namespace BrBrDbTelemetry
                     txtApiKeyInstall.Text.Trim(),
                     txtTelemetryPathInstall.Text.Trim()
                 );
+                SyncLiveFeedbackSinksIfEnabled();
 
                 MessageBox.Show("Plugin installed and configured successfully!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 RefreshInstallationState();
@@ -2254,10 +2261,12 @@ namespace BrBrDbTelemetry
         private void RefreshSinksList()
         {
             lstSinks.Items.Clear();
+            int lfPort = _lfConfig != null ? _lfConfig.Port : LiveFeedback.LiveFeedbackConfig.DefaultPort;
             for (int i = 0; i < config.sinks.Count; i++)
             {
                 var s = config.sinks[i];
-                lstSinks.Items.Add(string.Format("Sink {0}: {1} ({2})", i + 1, s.type, s.enabled ? "On" : "Off"));
+                string suffix = InstallManager.IsLiveFeedbackSink(s, lfPort) ? " [Live Feedback]" : "";
+                lstSinks.Items.Add(string.Format("Sink {0}: {1} ({2}){3}", i + 1, s.type, s.enabled ? "On" : "Off", suffix));
             }
             if (config.sinks.Count > 0)
             {
@@ -2353,7 +2362,10 @@ namespace BrBrDbTelemetry
                         txtSinkServer.Text = config.sinks[idx].server_address;
                     }
                     UpdateSinkFieldVisibility(newType);
-                    lstSinks.Items[idx] = string.Format("Sink {0}: {1} ({2})", idx + 1, newType, config.sinks[idx].enabled ? "On" : "Off");
+                    string suffix = InstallManager.IsLiveFeedbackSink(config.sinks[idx], _lfConfig != null ? _lfConfig.Port : LiveFeedback.LiveFeedbackConfig.DefaultPort)
+                        ? " [Live Feedback]"
+                        : "";
+                    lstSinks.Items[idx] = string.Format("Sink {0}: {1} ({2}){3}", idx + 1, newType, config.sinks[idx].enabled ? "On" : "Off", suffix);
                 }
                 finally
                 {
@@ -2374,7 +2386,10 @@ namespace BrBrDbTelemetry
                 suppressSinkEvents = true;
                 try
                 {
-                    lstSinks.Items[idx] = string.Format("Sink {0}: {1} ({2})", idx + 1, config.sinks[idx].type, chkSinkEnabled.Checked ? "On" : "Off");
+                    string suffix = InstallManager.IsLiveFeedbackSink(config.sinks[idx], _lfConfig != null ? _lfConfig.Port : LiveFeedback.LiveFeedbackConfig.DefaultPort)
+                        ? " [Live Feedback]"
+                        : "";
+                    lstSinks.Items[idx] = string.Format("Sink {0}: {1} ({2}){3}", idx + 1, config.sinks[idx].type, chkSinkEnabled.Checked ? "On" : "Off", suffix);
                 }
                 finally
                 {
@@ -2715,6 +2730,7 @@ namespace BrBrDbTelemetry
                     Directory.CreateDirectory(dir);
                 string configJson = ConfigHelper.Serialize(config);
                 File.WriteAllText(configPath, configJson, Encoding.UTF8);
+                RefreshLiveFeedbackServerFromConfigs();
 
                 // If the telemetry daemon is currently running,
                 // restart the daemon so the newly saved configuration takes effect immediately.

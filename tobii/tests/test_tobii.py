@@ -1,11 +1,11 @@
 """Unit and integration tests for `tobii` TTP protocol, BRT1 streams, MediaPipe, and GUI gating."""
 
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
 import math
 import os
-import socket
 import struct
 import tempfile
 import threading
@@ -1440,14 +1440,103 @@ def test_fullscreen_calibration_opens_in_verify_and_populates_edid(monkeypatch: 
             app._on_close()
 
 
+@dataclass(frozen=True)
+class _TestGazeSample:
+    """Lightweight gaze sample record for local HTTP receiver tests."""
+
+    time_s: float
+    gaze_x: Optional[float]
+    gaze_y: Optional[float]
+    gaze_valid: bool
+    is_live: bool
+
+
+def _iter_http_body_chunks(rfile: Any, headers: Any) -> Any:
+    transfer_encoding = str(headers.get('Transfer-Encoding', '')).lower()
+    if 'chunked' in transfer_encoding:
+        while True:
+            line = rfile.readline(65536)
+            if not line:
+                break
+            size_part = line.split(b';', 1)[0].strip()
+            if not size_part:
+                continue
+            chunk_size = int(size_part, 16)
+            if chunk_size == 0:
+                while True:
+                    trailer = rfile.readline(65536)
+                    if not trailer or trailer in (b'\r\n', b'\n'):
+                        break
+                break
+            buf = bytearray()
+            while len(buf) < chunk_size:
+                part = rfile.read(chunk_size - len(buf))
+                if not part:
+                    raise EOFError('Unexpected EOF while reading HTTP body.')
+                buf.extend(part)
+            rfile.readline(4)
+            yield bytes(buf)
+        return
+
+    content_length_raw = headers.get('Content-Length')
+    if content_length_raw is not None:
+        remaining = max(0, int(content_length_raw))
+        while remaining > 0:
+            chunk = rfile.read(min(4096, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+        return
+
+    while True:
+        read_fn = getattr(rfile, 'read1', rfile.read)
+        chunk = read_fn(4096)
+        if not chunk:
+            break
+        yield chunk
+
+
 def _start_brt1_test_rx(
     hdr_out: List[Tuple[str, Dict[str, Any]]],
     gaze_out: List[Any],
+    port: int = 0,
 ) -> Any:
     """Start a local chunked-HTTP BRT1 receiver for Tobii uploader tests."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from socketserver import ThreadingMixIn
-    from live_feedback.stream_server import DecodedGazeSample, _iter_http_body_chunks
+
+    class _Srv(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def __init__(self, server_address: Any, RequestHandlerClass: Any) -> None:
+            self._conn_lock = threading.Lock()
+            self._active_conns: Set[Any] = set()
+            super().__init__(server_address, RequestHandlerClass)
+
+        def register_conn(self, conn: Any) -> None:
+            with self._conn_lock:
+                self._active_conns.add(conn)
+
+        def unregister_conn(self, conn: Any) -> None:
+            with self._conn_lock:
+                self._active_conns.discard(conn)
+
+        def server_close(self) -> None:
+            with self._conn_lock:
+                conns = list(self._active_conns)
+                self._active_conns.clear()
+            for conn in conns:
+                try:
+                    conn.shutdown(2)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            super().server_close()
 
     class _MultiStreamHandler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -1456,37 +1545,40 @@ def _start_brt1_test_rx(
             return
 
         def do_POST(self) -> None:  # noqa: N802
+            srv: _Srv = self.server  # type: ignore[assignment]
+            srv.register_conn(self.connection)
             dec = Brt1StreamDecoder()
-            for chunk in _iter_http_body_chunks(self.rfile, self.headers):
-                dec.feed(chunk)
-                for ev in dec.pop_events():
-                    if ev.chunk_type == CHUNK_METADATA and ev.metadata:
-                        hdr_out.append((ev.metadata.get('stream', ''), ev.metadata))
-                    elif ev.samples and dec.metadata.get('stream') == STREAM_TOBII_GAZE:
-                        for row in ev.samples:
-                            gx, gy = row[1], row[2]
-                            valid = not (math.isnan(gx) or math.isnan(gy))
-                            gaze_out.append(
-                                DecodedGazeSample(
-                                    time_s=row[0],
-                                    gaze_x=gx if valid else None,
-                                    gaze_y=gy if valid else None,
-                                    gaze_valid=valid,
-                                    is_live=True,
+            try:
+                for chunk in _iter_http_body_chunks(self.rfile, self.headers):
+                    dec.feed(chunk)
+                    for ev in dec.pop_events():
+                        if ev.chunk_type == CHUNK_METADATA and ev.metadata:
+                            hdr_out.append((ev.metadata.get('stream', ''), ev.metadata))
+                        elif ev.samples and dec.metadata.get('stream') == STREAM_TOBII_GAZE:
+                            for row in ev.samples:
+                                gx, gy = row[1], row[2]
+                                valid = not (math.isnan(gx) or math.isnan(gy))
+                                gaze_out.append(
+                                    _TestGazeSample(
+                                        time_s=row[0],
+                                        gaze_x=gx if valid else None,
+                                        gaze_y=gy if valid else None,
+                                        gaze_valid=valid,
+                                        is_live=True,
+                                    )
                                 )
-                            )
-            body = b'{"status":"ok"}'
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+            finally:
+                srv.unregister_conn(self.connection)
 
-    class _Srv(ThreadingMixIn, HTTPServer):
-        daemon_threads = True
-        allow_reuse_address = True
-
-    s = _Srv(('127.0.0.1', 0), _MultiStreamHandler)
+    s = _Srv(('127.0.0.1', port), _MultiStreamHandler)
     t = threading.Thread(target=s.serve_forever, daemon=True)
     t.start()
     s._thread = t  # type: ignore[attr-defined]
@@ -1495,12 +1587,10 @@ def _start_brt1_test_rx(
 
 def test_aux_session_manager_live_multisink_brt1_streaming() -> None:
     """Verify Tobii streams live chunked BRT1 simultaneously to multiple HTTP sinks before stop."""
-    from live_feedback.stream_server import DecodedGazeSample
-
     srv1_headers: List[Tuple[str, Dict[str, Any]]] = []
-    srv1_gaze: List[DecodedGazeSample] = []
+    srv1_gaze: List[_TestGazeSample] = []
     srv2_headers: List[Tuple[str, Dict[str, Any]]] = []
-    srv2_gaze: List[DecodedGazeSample] = []
+    srv2_gaze: List[_TestGazeSample] = []
 
     rx1 = _start_brt1_test_rx(srv1_headers, srv1_gaze)
     rx2 = _start_brt1_test_rx(srv2_headers, srv2_gaze)
@@ -1787,11 +1877,7 @@ def test_aux_session_manager_standby_streaming_and_session_handoff() -> None:
 
 
 def test_usb_service_detection_port_takeover_and_gaze_reconnect() -> None:
-    """Verify service check, exclusive port takeover, and <1.5s SSE gaze reconnect after server restart."""
-    from live_feedback.main import LiveFeedbackController
-    from live_feedback.overlay import OverlayStateHub
-    from live_feedback.stream_server import LiveStreamServer
-
+    """Verify service check, exclusive port takeover, and <1.5s gaze reconnect after receiver restart."""
     # 1. Windows service query works without Invalid state= error and filters cleanly
     real_svcs = get_windows_tobii_services_running()
     assert isinstance(real_svcs, list)
@@ -1819,20 +1905,11 @@ def test_usb_service_detection_port_takeover_and_gaze_reconnect() -> None:
         mgr2.stop()
         mgr1.stop()
 
-    # 3. TobiiAuxSessionManager -> LiveStreamServer -> SSE /events across server restart (<1.5s)
-    hub1 = OverlayStateHub()
-    ctrl1 = LiveFeedbackController(server_url='https://example.test', overlay_hub=hub1)
-    srv1 = LiveStreamServer(
-        host='127.0.0.1',
-        port=0,
-        on_header=ctrl1.on_header,
-        on_samples=ctrl1.on_samples,
-        on_gaze_samples=ctrl1.on_gaze_samples,
-        overlay_hub=hub1,
-        status_provider=ctrl1.health_status,
-    )
-    srv1.start()
-    live_port = srv1.bound_port
+    # 3. TobiiAuxSessionManager standby reconnect (<1.5s) across receiver restart
+    hdr1: List[Tuple[str, Dict[str, Any]]] = []
+    gaze1: List[_TestGazeSample] = []
+    rx1 = _start_brt1_test_rx(hdr1, gaze1, port=0)
+    live_port = rx1.server_address[1]  # type: ignore[attr-defined]
 
     mgr = TobiiAuxSessionManager(
         host='127.0.0.1',
@@ -1841,8 +1918,7 @@ def test_usb_service_detection_port_takeover_and_gaze_reconnect() -> None:
         standby_sinks=[parse_sink_spec(f'http://127.0.0.1:{live_port}')],
     )
     mgr.start()
-    srv2: Optional[LiveStreamServer] = None
-    sse_sock: Optional[socket.socket] = None
+    rx2: Any = None
     try:
         t0 = 1710000700.0
         deadline = time.monotonic() + 2.0
@@ -1860,36 +1936,21 @@ def test_usb_service_detection_port_takeover_and_gaze_reconnect() -> None:
             )
             idx += 1
             time.sleep(0.02)
-            if ctrl1.health_status()['gaze_valid_received'] >= 2 and mgr.context.standby_connected:
+            if len([g for g in gaze1 if g.gaze_valid]) >= 2 and mgr.context.standby_connected:
                 break
 
-        assert ctrl1.health_status()['gaze_valid_received'] >= 2
+        assert len([g for g in gaze1 if g.gaze_valid]) >= 2
         assert mgr.context.standby_connected is True
 
-        # Simulate restarting Live Feedback on the same port while Tobii keeps running
-        srv1.stop()
+        # Simulate restarting downstream receiver on the same port while Tobii keeps running
+        rx1.shutdown()
+        rx1.server_close()
+        rx1._thread.join(timeout=1.0)  # type: ignore[attr-defined]
 
-        hub2 = OverlayStateHub()
-        ctrl2 = LiveFeedbackController(server_url='https://example.test', overlay_hub=hub2)
-        srv2 = LiveStreamServer(
-            host='127.0.0.1',
-            port=live_port,
-            on_header=ctrl2.on_header,
-            on_samples=ctrl2.on_samples,
-            on_gaze_samples=ctrl2.on_gaze_samples,
-            overlay_hub=hub2,
-            status_provider=ctrl2.health_status,
-        )
-        srv2.start()
+        hdr2: List[Tuple[str, Dict[str, Any]]] = []
+        gaze2: List[_TestGazeSample] = []
+        rx2 = _start_brt1_test_rx(hdr2, gaze2, port=live_port)
 
-        sse_sock = socket.create_connection(('127.0.0.1', live_port), timeout=2.0)
-        sse_sock.sendall(
-            b'GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n'
-        )
-        sse_sock.settimeout(0.05)
-
-        sse_buf = bytearray()
-        valid_sse_seen = False
         reconn_deadline = time.monotonic() + 1.5
         while time.monotonic() < reconn_deadline:
             mgr.on_gaze_sample(
@@ -1904,27 +1965,17 @@ def test_usb_service_detection_port_takeover_and_gaze_reconnect() -> None:
             )
             idx += 1
             time.sleep(0.03)
-            try:
-                chunk = sse_sock.recv(8192)
-                if chunk:
-                    sse_buf.extend(chunk)
-            except socket.timeout:
-                pass
-            for line in sse_buf.decode('utf-8', errors='replace').splitlines():
-                if line.startswith('data: '):
-                    ev = json.loads(line[6:])
-                    if ev.get('type') == 'tick' and ev.get('gaze', {}).get('valid') is True:
-                        valid_sse_seen = True
-                        break
-            if valid_sse_seen and ctrl2.health_status()['gaze_valid_received'] >= 1:
+            if len([g for g in gaze2 if g.gaze_valid]) >= 1:
                 break
 
-        assert ctrl2.health_status()['gaze_valid_received'] >= 1
-        assert valid_sse_seen is True
+        assert len([g for g in gaze2 if g.gaze_valid]) >= 1
     finally:
-        if sse_sock is not None:
-            sse_sock.close()
         mgr.stop()
-        srv1.stop()
-        if srv2 is not None:
-            srv2.stop()
+        for srv in (rx1, rx2):
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                    srv._thread.join(timeout=1.0)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
