@@ -237,6 +237,7 @@ namespace BrBrDbTelemetry
 
             trkLfVolume = new TrackBar
             {
+                AutoSize = false,
                 Location = new Point(72, 8),
                 Size = new Size(160, 30),
                 Minimum = 0,
@@ -408,6 +409,16 @@ namespace BrBrDbTelemetry
 
             this.Controls.Add(pnlLiveFeedback);
             _lfUiReady = true;
+        }
+
+        private void ScaleLiveFeedbackColumns(Func<int, int> scalePx)
+        {
+            if (lvLfTurns == null || lvLfTurns.Columns.Count < 7)
+                return;
+
+            int[] baseWidths = { 172, 80, 90, 134, 100, 106, 106 };
+            for (int i = 0; i < baseWidths.Length; i++)
+                lvLfTurns.Columns[i].Width = scalePx(baseWidths[i]);
         }
 
         private void SwitchAppMode(string mode)

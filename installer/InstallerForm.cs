@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using System.Collections.Generic;
 using System.Text;
@@ -55,10 +56,25 @@ namespace BrBrDbTelemetry
         private Button btnDaemonToggle;
         private System.Windows.Forms.Timer timerDaemonCheck;
 
-        // Dragging variables
-        private bool isDragging = false;
-        private Point dragCursorPoint;
-        private Point dragFormPoint;
+        private DpiLayoutSnapshot _dpiLayout;
+        private int _currentDpi = 96;
+
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+        private const int WM_NCLBUTTONDOWN = 0xA1;
+        private const int HTCAPTION = 0x2;
+        private const int WM_EXITSIZEMOVE = 0x0232;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         // UI Components
         private Panel pnlTitleBar;
@@ -168,9 +184,15 @@ namespace BrBrDbTelemetry
         private InstallManager.GitHubReleaseInfo cachedReleaseInfo = null;
         private bool isCheckingForUpdates = false;
 
+        private static int ScalePx(int px96, int dpi) => (int)Math.Round(px96 * (dpi / 96.0f));
+
+        private int ScalePx(int px96) => ScalePx(px96, _currentDpi > 0 ? _currentDpi : this.DeviceDpi);
+
         public InstallerForm()
         {
-            this.Size = new Size(820, 520);
+            this.SuspendLayout();
+            this.AutoScaleMode = AutoScaleMode.None;
+            this.ClientSize = new Size(820, 520);
             this.FormBorderStyle = FormBorderStyle.None;
             this.BackColor = ColorBg;
             this.ForeColor = ColorText;
@@ -191,11 +213,79 @@ namespace BrBrDbTelemetry
             rf2Path = InstallManager.DetectRFactor2Path();
             daemonInstallPath = InstallManager.GetDefaultDaemonInstallDirectory();
             txtRf2Path.Text = rf2Path;
+
+            this.ResumeLayout(false);
+            _dpiLayout = DpiLayoutSnapshot.Capture(this, 820, 520);
+        }
+
+        private void ScaleListViewColumns(int dpi)
+        {
+            if (lvSessions != null && lvSessions.Columns.Count >= 4)
+            {
+                lvSessions.Columns[0].Width = ScalePx(100, dpi);
+                lvSessions.Columns[1].Width = ScalePx(80, dpi);
+                lvSessions.Columns[2].Width = ScalePx(301, dpi);
+                lvSessions.Columns[3].Width = ScalePx(95, dpi);
+                AdjustSessionColumnWidths();
+            }
+            ScaleLiveFeedbackColumns(w => ScalePx(w, dpi));
+        }
+
+        private void ApplyCurrentDpi(int dpi, bool recenterOnScreen, Point? explicitLocation = null)
+        {
+            if (dpi <= 0)
+                dpi = 96;
+            _currentDpi = dpi;
+            _dpiLayout?.Apply(this, dpi);
+            ScaleListViewColumns(dpi);
+            UpdateNavigationButtons();
+
+            int targetW = ScalePx(820, dpi);
+            int targetH = ScalePx(520, dpi);
+
+            if (recenterOnScreen)
+            {
+                var wa = Screen.FromControl(this).WorkingArea;
+                int x = wa.Left + Math.Max(0, (wa.Width - targetW) / 2);
+                int y = wa.Top + Math.Max(0, (wa.Height - targetH) / 2);
+                if (this.IsHandleCreated)
+                    SetWindowPos(this.Handle, IntPtr.Zero, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+                else
+                    this.Bounds = new Rectangle(x, y, targetW, targetH);
+            }
+            else if (explicitLocation.HasValue && this.IsHandleCreated)
+            {
+                SetWindowPos(this.Handle, IntPtr.Zero, explicitLocation.Value.X, explicitLocation.Value.Y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            else if (this.IsHandleCreated)
+            {
+                SetWindowPos(this.Handle, IntPtr.Zero, 0, 0, targetW, targetH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+
+            this.Invalidate(true);
+        }
+
+        private void EnsureLiveDpiAndSize()
+        {
+            int liveDpi = DpiNative.GetDpiForControl(this);
+            int expectedW = ScalePx(820, liveDpi);
+            int expectedH = ScalePx(520, liveDpi);
+            if (liveDpi != _currentDpi || this.ClientSize.Width != expectedW || this.ClientSize.Height != expectedH)
+            {
+                ApplyCurrentDpi(liveDpi, recenterOnScreen: false);
+            }
         }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            int dpi = DpiNative.GetDpiForControl(this);
+            ApplyCurrentDpi(dpi, recenterOnScreen: true);
+            int afterDpi = DpiNative.GetDpiForControl(this);
+            if (afterDpi != dpi)
+            {
+                ApplyCurrentDpi(afterDpi, recenterOnScreen: true);
+            }
             RefreshInstallationState();
             StartLiveFeedbackIfEnabled();
 
@@ -211,11 +301,37 @@ namespace BrBrDbTelemetry
             timerDaemonCheck.Start();
         }
 
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            e.Cancel = true;
+            base.OnDpiChanged(e);
+            ApplyCurrentDpi(e.DeviceDpiNew, recenterOnScreen: false, explicitLocation: e.SuggestedRectangle.Location);
+            if (IsHandleCreated)
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (!IsDisposed)
+                        EnsureLiveDpiAndSize();
+                }));
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == WM_EXITSIZEMOVE && !IsDisposed)
+            {
+                EnsureLiveDpiAndSize();
+            }
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             ShutdownLiveFeedback();
             timerDaemonCheck?.Stop();
             timerDaemonCheck?.Dispose();
+            _dpiLayout?.Dispose();
+            _dpiLayout = null;
             base.OnFormClosing(e);
         }
 
@@ -229,8 +345,6 @@ namespace BrBrDbTelemetry
                 BackColor = ColorTitleBar
             };
             pnlTitleBar.MouseDown += TitleBar_MouseDown;
-            pnlTitleBar.MouseMove += TitleBar_MouseMove;
-            pnlTitleBar.MouseUp += TitleBar_MouseUp;
 
             picAppIcon = new PictureBox
             {
@@ -240,8 +354,6 @@ namespace BrBrDbTelemetry
                 Image = this.Icon.ToBitmap()
             };
             picAppIcon.MouseDown += TitleBar_MouseDown;
-            picAppIcon.MouseMove += TitleBar_MouseMove;
-            picAppIcon.MouseUp += TitleBar_MouseUp;
             pnlTitleBar.Controls.Add(picAppIcon);
 
             lblTitle = new Label
@@ -253,8 +365,6 @@ namespace BrBrDbTelemetry
                 Location = new Point(38, 10)
             };
             lblTitle.MouseDown += TitleBar_MouseDown;
-            lblTitle.MouseMove += TitleBar_MouseMove;
-            lblTitle.MouseUp += TitleBar_MouseUp;
 
             btnClose = new Button
             {
@@ -1173,9 +1283,12 @@ namespace BrBrDbTelemetry
             string headerText = InstallManager.GetSessionMetadataHeader(meta.FileInfo);
 
             using (var dlg = new Form())
+            using (var dlgLayoutHolder = new DpiLayoutHolder())
             {
+                dlg.SuspendLayout();
+                dlg.AutoScaleMode = AutoScaleMode.None;
                 dlg.Text = "Session Metadata - " + meta.FileInfo.Name;
-                dlg.Size = new Size(640, 500);
+                dlg.ClientSize = new Size(640, 500);
                 dlg.MinimumSize = new Size(420, 300);
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.BackColor = ColorBg;
@@ -1252,6 +1365,34 @@ namespace BrBrDbTelemetry
                 dlg.Controls.Add(btnCloseDlg);
 
                 dlg.CancelButton = btnCloseDlg;
+                dlg.ResumeLayout(false);
+                dlgLayoutHolder.Snapshot = DpiLayoutSnapshot.Capture(dlg, 640, 500);
+                dlg.Load += (s, ev) =>
+                {
+                    int dlgDpi = DpiNative.GetDpiForControl(dlg);
+                    dlgLayoutHolder.Snapshot.Apply(dlg, dlgDpi);
+                    dlg.MinimumSize = new Size(ScalePx(420, dlgDpi), ScalePx(300, dlgDpi));
+                    dlg.Location = new Point(
+                        this.Left + Math.Max(0, (this.Width - dlg.Width) / 2),
+                        this.Top + Math.Max(0, (this.Height - dlg.Height) / 2));
+                };
+                dlg.DpiChanged += (s, ev) =>
+                {
+                    ev.Cancel = true;
+                    dlgLayoutHolder.Snapshot.Apply(dlg, ev.DeviceDpiNew);
+                    dlg.MinimumSize = new Size(ScalePx(420, ev.DeviceDpiNew), ScalePx(300, ev.DeviceDpiNew));
+                    if (dlg.IsHandleCreated)
+                    {
+                        SetWindowPos(
+                            dlg.Handle,
+                            IntPtr.Zero,
+                            ev.SuggestedRectangle.Left,
+                            ev.SuggestedRectangle.Top,
+                            ScalePx(640, ev.DeviceDpiNew),
+                            ScalePx(500, ev.DeviceDpiNew),
+                            SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                };
                 dlg.Shown += (s, ev) =>
                 {
                     txtHeader.SelectionStart = 0;
@@ -1806,13 +1947,13 @@ namespace BrBrDbTelemetry
             UpdateDaemonStatusUI();
 
             // Reposition visible sidebar buttons below simulator dropdown and daemon status panel
-            int startY = 134;
+            int startY = pnlDaemonStatus.Bottom + ScalePx(8);
             foreach (var btn in navButtons)
             {
                 if (btn.Visible)
                 {
                     btn.Location = new Point(0, startY);
-                    startY += 45;
+                    startY += btn.Height + ScalePx(5);
                 }
             }
 
@@ -2752,25 +2893,208 @@ namespace BrBrDbTelemetry
         #region Dragging Chrome
         private void TitleBar_MouseDown(object sender, MouseEventArgs e)
         {
-            isDragging = true;
-            dragCursorPoint = Cursor.Position;
-            dragFormPoint = this.Location;
-        }
-
-        private void TitleBar_MouseMove(object sender, MouseEventArgs e)
-        {
-            if (isDragging)
+            if (e.Button == MouseButtons.Left)
             {
-                Point dif = Point.Subtract(Cursor.Position, new Size(dragCursorPoint));
-                this.Location = Point.Add(dragFormPoint, new Size(dif));
+                ReleaseCapture();
+                SendMessage(this.Handle, WM_NCLBUTTONDOWN, HTCAPTION, IntPtr.Zero);
             }
         }
-
-        private void TitleBar_MouseUp(object sender, MouseEventArgs e)
-        {
-            isDragging = false;
-        }
         #endregion
+
+        private sealed class DpiLayoutHolder : IDisposable
+        {
+            public DpiLayoutSnapshot Snapshot { get; set; }
+            public void Dispose() => Snapshot?.Dispose();
+        }
+
+        private sealed class DpiLayoutSnapshot : IDisposable
+        {
+            private sealed class Entry
+            {
+                public Control Control;
+                public Rectangle BaseBounds;
+                public bool IsAutoSize;
+                public string FontFamily;
+                public float FontPt;
+                public FontStyle FontStyle;
+                public Font AppliedFont;
+            }
+
+            private readonly int _baseClientW;
+            private readonly int _baseClientH;
+            private readonly string _formFontFamily;
+            private readonly float _formFontPt;
+            private readonly FontStyle _formFontStyle;
+            private readonly List<Entry> _entries = new List<Entry>();
+            private readonly Dictionary<Control, Entry> _entryByControl = new Dictionary<Control, Entry>();
+            private Font _formAppliedFont;
+            private bool _isApplying;
+            private int _appliedDpi;
+
+            private DpiLayoutSnapshot(Form form, int baseClientW, int baseClientH)
+            {
+                _baseClientW = baseClientW;
+                _baseClientH = baseClientH;
+                _formFontFamily = form.Font.FontFamily.Name;
+                _formFontPt = form.Font.SizeInPoints;
+                _formFontStyle = form.Font.Style;
+            }
+
+            public static DpiLayoutSnapshot Capture(Form form, int baseClientW, int baseClientH)
+            {
+                var snap = new DpiLayoutSnapshot(form, baseClientW, baseClientH);
+                snap.CaptureChildren(form);
+                return snap;
+            }
+
+            private void CaptureChildren(Control parent)
+            {
+                foreach (Control ctrl in parent.Controls)
+                {
+                    bool isAutoSize = (ctrl is Label lbl && lbl.AutoSize) ||
+                                      (ctrl is CheckBox chk && chk.AutoSize);
+                    var entry = new Entry
+                    {
+                        Control = ctrl,
+                        BaseBounds = ctrl.Bounds,
+                        IsAutoSize = isAutoSize,
+                        FontFamily = ctrl.Font.FontFamily.Name,
+                        FontPt = ctrl.Font.SizeInPoints,
+                        FontStyle = ctrl.Font.Style,
+                    };
+                    _entries.Add(entry);
+                    _entryByControl[ctrl] = entry;
+                    ctrl.HandleCreated += OnControlHandleCreated;
+
+                    if (ctrl is Panel)
+                    {
+                        CaptureChildren(ctrl);
+                    }
+                }
+            }
+
+            private void OnControlHandleCreated(object sender, EventArgs e)
+            {
+                if (_isApplying || _appliedDpi <= 0)
+                    return;
+
+                if (sender is Control ctrl && !ctrl.IsDisposed && _entryByControl.TryGetValue(ctrl, out var entry))
+                {
+                    ApplyEntryFont(entry, _appliedDpi);
+                }
+            }
+
+            private static void ApplyEntryFont(Entry entry, int dpi)
+            {
+                var ctrl = entry.Control;
+                if (ctrl == null || ctrl.IsDisposed)
+                    return;
+
+                float targetPx = entry.FontPt * (dpi / 72.0f);
+                if (entry.AppliedFont != null &&
+                    ReferenceEquals(ctrl.Font, entry.AppliedFont) &&
+                    entry.AppliedFont.Unit == GraphicsUnit.Pixel &&
+                    Math.Abs(entry.AppliedFont.Size - targetPx) < 0.01f)
+                {
+                    return;
+                }
+
+                var newFont = new Font(entry.FontFamily, targetPx, entry.FontStyle, GraphicsUnit.Pixel);
+                var oldOwned = entry.AppliedFont;
+                entry.AppliedFont = newFont;
+                ctrl.Font = newFont;
+                if (oldOwned != null && !ReferenceEquals(oldOwned, newFont))
+                {
+                    try { oldOwned.Dispose(); } catch { }
+                }
+            }
+
+            public void Apply(Form form, int dpi)
+            {
+                if (dpi <= 0)
+                    return;
+
+                int targetW = ScalePx(_baseClientW, dpi);
+                int targetH = ScalePx(_baseClientH, dpi);
+                if (_appliedDpi == dpi)
+                {
+                    if (form.ClientSize.Width != targetW || form.ClientSize.Height != targetH)
+                        form.ClientSize = new Size(targetW, targetH);
+                    return;
+                }
+
+                form.SuspendLayout();
+                _isApplying = true;
+                try
+                {
+                    var oldFormFont = _formAppliedFont;
+                    var formFont = new Font(_formFontFamily, _formFontPt * (dpi / 72.0f), _formFontStyle, GraphicsUnit.Pixel);
+                    _formAppliedFont = formFont;
+                    form.Font = formFont;
+                    if (oldFormFont != null && !ReferenceEquals(oldFormFont, formFont))
+                    {
+                        try { oldFormFont.Dispose(); } catch { }
+                    }
+
+                    form.ClientSize = new Size(targetW, targetH);
+
+                    foreach (var entry in _entries)
+                    {
+                        var ctrl = entry.Control;
+                        if (ctrl == null || ctrl.IsDisposed)
+                            continue;
+
+                        ApplyEntryFont(entry, dpi);
+
+                        if (entry.IsAutoSize)
+                        {
+                            ctrl.Location = new Point(
+                                ScalePx(entry.BaseBounds.X, dpi),
+                                ScalePx(entry.BaseBounds.Y, dpi));
+                        }
+                        else
+                        {
+                            ctrl.Bounds = new Rectangle(
+                                ScalePx(entry.BaseBounds.X, dpi),
+                                ScalePx(entry.BaseBounds.Y, dpi),
+                                ScalePx(entry.BaseBounds.Width, dpi),
+                                ScalePx(entry.BaseBounds.Height, dpi));
+                        }
+                    }
+
+                    _appliedDpi = dpi;
+                }
+                finally
+                {
+                    _isApplying = false;
+                    form.ResumeLayout(true);
+                    form.PerformLayout();
+                }
+            }
+
+            public void Dispose()
+            {
+                foreach (var entry in _entries)
+                {
+                    if (entry.Control != null)
+                    {
+                        entry.Control.HandleCreated -= OnControlHandleCreated;
+                    }
+                    if (entry.AppliedFont != null)
+                    {
+                        try { entry.AppliedFont.Dispose(); } catch { }
+                        entry.AppliedFont = null;
+                    }
+                }
+                if (_formAppliedFont != null)
+                {
+                    try { _formAppliedFont.Dispose(); } catch { }
+                    _formAppliedFont = null;
+                }
+                _entryByControl.Clear();
+                _entries.Clear();
+            }
+        }
     }
 
     #region Custom Controls (For aesthetics)
@@ -2875,6 +3199,7 @@ namespace BrBrDbTelemetry
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             // Draw Background
             Color bg = Color.FromArgb(24, 24, 37); // normal sidebar bg
@@ -2889,23 +3214,32 @@ namespace BrBrDbTelemetry
             }
 
             // Draw Active Indicator Line
+            int dpi = DpiNative.GetDpiForControl(this);
+            float scale = dpi / 96.0f;
             if (isActive)
             {
+                int barW = Math.Max(1, (int)Math.Round(5f * scale));
                 using (var brush = new SolidBrush(Color.FromArgb(136, 57, 239)))
                 {
-                    g.FillRectangle(brush, 0, 0, 5, this.Height);
+                    g.FillRectangle(brush, 0, 0, barW, this.Height);
                 }
             }
 
             // Draw Text
-            using (var brush = new SolidBrush(isActive ? Color.White : Color.FromArgb(205, 214, 244)))
+            int padLeft = (int)Math.Round(15f * scale);
+            Color textColor = isActive ? Color.White : Color.FromArgb(205, 214, 244);
+            float fontPx = 9.5f * (dpi / 72.0f);
+            using (var font = new Font("Segoe UI", fontPx, isActive ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var brush = new SolidBrush(textColor))
+            using (var sf = new StringFormat
             {
-                var sf = new StringFormat
-                {
-                    LineAlignment = StringAlignment.Center,
-                    Alignment = StringAlignment.Near
-                };
-                g.DrawString(LabelText, new Font("Segoe UI", 9.5f, isActive ? FontStyle.Bold : FontStyle.Regular), brush, new Rectangle(15, 0, this.Width - 15, this.Height), sf);
+                LineAlignment = StringAlignment.Center,
+                Alignment = StringAlignment.Near,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap,
+            })
+            {
+                g.DrawString(LabelText, font, brush, new RectangleF(padLeft, 0, Math.Max(0, this.Width - padLeft), this.Height), sf);
             }
         }
     }
@@ -2940,19 +3274,45 @@ namespace BrBrDbTelemetry
             base.OnPaint(e);
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            int dpi = DpiNative.GetDpiForControl(this);
+            float scale = dpi / 96.0f;
             Color circleColor = isHovered ? Color.FromArgb(166, 129, 246) : Color.FromArgb(166, 173, 200);
-            using (var pen = new Pen(circleColor, 1.2f))
+            int pad = Math.Max(1, (int)Math.Round(1f * scale));
+            using (var pen = new Pen(circleColor, 1.2f * scale))
             {
-                g.DrawEllipse(pen, 1, 1, Width - 3, Height - 3);
+                g.DrawEllipse(pen, pad, pad, Math.Max(1, Width - 3 * pad), Math.Max(1, Height - 3 * pad));
             }
 
-            using (var font = new Font("Segoe UI", 8.0f, FontStyle.Bold))
+            float fontPx = 8.0f * (dpi / 72.0f);
+            using (var font = new Font("Segoe UI", fontPx, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var brush = new SolidBrush(circleColor))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
                 g.DrawString("?", font, brush, new RectangleF(0, 0, Width, Height), sf);
             }
+        }
+    }
+
+    internal static class DpiNative
+    {
+        [DllImport("user32.dll")]
+        internal static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        internal static int GetDpiForControl(Control ctrl)
+        {
+            if (ctrl != null && ctrl.IsHandleCreated)
+            {
+                try
+                {
+                    uint d = GetDpiForWindow(ctrl.Handle);
+                    if (d > 0)
+                        return (int)d;
+                }
+                catch { }
+            }
+            return (ctrl != null && ctrl.DeviceDpi > 0) ? ctrl.DeviceDpi : 96;
         }
     }
     #endregion
