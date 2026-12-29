@@ -1,32 +1,39 @@
 """
-Utility to render track boundaries on top of Google Maps satellite imagery.
-Uses Playwright to screenshot a Leaflet map with Google Satellite tiles.
+Utility to render and interactively align rFactor track boundaries on top of
+Google Maps satellite imagery.
 
 Instructions for devising track corrections:
-1. Identify the track alignment issues (offset or rotation) in the rendered JPEG.
-2. Update the track's entry in `race_tools/race_tools/rfactor.py` (lat, lon, or Correction values).
-3. Run this script: `python3 render_track.py <track_name>`.
+1. Run this script: `python3 utils/render_rfactor_track.py <track_name>`.
    The script will automatically:
    - Find the matching .AIW file in `track_extractor/unpacked/`.
    - Re-run `parse_aiw.py` to regenerate the GeoJSON with your updated corrections.
-   - Capture a new satellite render to verify the fix.
+   - Generate an interactive HTML tuning page and open it directly in your browser.
+2. In the browser:
+   - Drag or use sliders / arrow keys / Q/E to align track boundaries with satellite tarmac.
+   - Click "Copy Correction" to copy the exact `track_data.Correction(...)` snippet.
+   - Update the track's entry in `race_tools/rfactor.py`.
 
-./venv/bin/python3 render_track.py "fulbeck"
+Pass `--screenshot` (or `--out foo.jpeg`) to capture a headless Playwright render instead.
+
+./utils/venv/bin/python3 utils/render_rfactor_track.py "fulbeck"
 """
-import os
-import sys
-import json
-import tempfile
+import argparse
 import asyncio
+import json
+import os
 import subprocess
-from playwright.async_api import async_playwright
+import sys
+import tempfile
+import webbrowser
 
 # Add project root to sys.path
 PROJECT_ROOT = os.environ.get('PROJECT_ROOT')
 if not PROJECT_ROOT:
     raise KeyError('PROJECT_ROOT environment variable is not set')
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
+from race_tools import rfactor, track_data  # noqa: E402
 from race_tools.sanitize import clean_slug  # noqa: E402
+from utils.render_ace_track import generate_tuner_html, invert_geojson_to_cartesian  # noqa: E402
 
 # Constants
 TRACK_DATA_DIR = os.path.join(PROJECT_ROOT, 'karting/data/tracks')
@@ -90,14 +97,11 @@ def resolve_geojson_by_alias(track_name: str) -> str | None:
     return None
 
 
-async def render_track_async(track_name: str) -> str:
+def locate_geojson(track_name: str) -> tuple[str, str]:
     """
-    Renders the track boundaries using Playwright.
+    Locates the GeoJSON file corresponding to track_name in TRACK_DATA_DIR.
+    Returns (geojson_path, resolved_slug).
     """
-    # 1. Re-process AIW if possible
-    reprocess_track(track_name)
-
-    # 2. Find and load GeoJSON
     slug = clean_slug(track_name)
     geojson_path = os.path.join(TRACK_DATA_DIR, f'{slug}.geojson')
 
@@ -117,6 +121,127 @@ async def render_track_async(track_name: str) -> str:
                     break
             if not found:
                 raise FileNotFoundError(f'Could not find GeoJSON for track: {track_name}')
+
+    return geojson_path, slug
+
+
+def resolve_rfactor_origin(
+    track_name: str,
+    geojson_path: str,
+    resolved_slug: str
+) -> rfactor.RFactorTrackOrigin:
+    """
+    Resolves the RFactorTrackOrigin using the input name, sidecar metadata, or resolved slug.
+    """
+    candidates: list[str] = [track_name]
+    sidecar_path = f'{geojson_path[:-8]}.json' if geojson_path.endswith('.geojson') else ''
+    sidecar_data: dict = {}
+    if sidecar_path and os.path.exists(sidecar_path):
+        try:
+            with open(sidecar_path, 'r', encoding='utf-8') as fh:
+                sidecar_data = json.load(fh)
+        except Exception:
+            sidecar_data = {}
+
+    if sidecar_data.get('track_name'):
+        candidates.append(sidecar_data['track_name'])
+    candidates.append(resolved_slug.replace('_', ' '))
+    aliases = sidecar_data.get('aliases', [])
+    if isinstance(aliases, list):
+        candidates.extend(aliases)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or not isinstance(candidate, str):
+            continue
+        norm = candidate.strip()
+        if not norm or norm.lower() in seen:
+            continue
+        seen.add(norm.lower())
+        try:
+            return rfactor.get_track_origin(norm)
+        except ValueError:
+            continue
+
+    raise ValueError(
+        f"Could not find rFactor origin for track '{track_name}' (slug '{resolved_slug}') in race_tools/rfactor.py"
+    )
+
+
+def launch_interactive_tuner(
+    track_name: str,
+    skip_extract: bool = False,
+    output_path: str | None = None
+) -> str:
+    """
+    Re-processes track AIW (unless skipped), loads geometry, and opens an interactive in-browser tuner.
+    """
+    if not skip_extract:
+        reprocess_track(track_name)
+
+    geojson_path, resolved_slug = locate_geojson(track_name)
+    print(f'Loading track geometry from: {geojson_path}')
+    with open(geojson_path, 'r', encoding='utf-8') as f:
+        geojson_data = json.load(f)
+
+    origin = resolve_rfactor_origin(track_name, geojson_path, resolved_slug)
+    features = invert_geojson_to_cartesian(geojson_data, origin)
+    m_per_deg_lat, m_per_deg_lon = track_data.wgs84_meters_per_degree(origin.lat)
+
+    html_content = generate_tuner_html(
+        track_slug=resolved_slug,
+        origin=origin,
+        features=features,
+        m_per_deg_lat=m_per_deg_lat,
+        m_per_deg_lon=m_per_deg_lon,
+        sim_name='rFactor'
+    )
+
+    if output_path and output_path.endswith('.html'):
+        output_html = os.path.abspath(output_path)
+    else:
+        output_html = os.path.abspath(f'{resolved_slug}_tune.html')
+
+    with open(output_html, 'w', encoding='utf-8') as f:
+        f.write(html_content)
+
+    print('\n' + '=' * 72)
+    print('rFactor Interactive Alignment Tuner')
+    print(f'Track:  {resolved_slug}')
+    print(f'Origin: ({origin.lat:.6f}, {origin.lon:.6f}), heading: {origin.heading}°')
+    print(
+        f'Current: track_data.Correction(north_m={origin.correction.north_m}, '
+        f'east_m={origin.correction.east_m}, angle_deg={origin.correction.angle_deg})'
+    )
+    print('-' * 72)
+    print('Interactive tuner HTML generated and opened in browser:')
+    print(f'file://{output_html}')
+    print('=' * 72 + '\n')
+
+    try:
+        webbrowser.open(f'file://{output_html}')
+    except Exception as e:
+        print(f'Notice: Could not automatically open browser ({e}). Please open the file URL above.')
+
+    return output_html
+
+
+async def render_track_async(
+    track_name: str,
+    skip_extract: bool = False,
+    output_path: str | None = None
+) -> str:
+    """
+    Renders the track boundaries using Playwright.
+    """
+    from playwright.async_api import async_playwright
+
+    # 1. Re-process AIW if possible
+    if not skip_extract:
+        reprocess_track(track_name)
+
+    # 2. Find and load GeoJSON
+    geojson_path, slug = locate_geojson(track_name)
 
     with open(geojson_path, 'r') as f:
         geojson_data = json.load(f)
@@ -186,7 +311,10 @@ async def render_track_async(track_name: str) -> str:
         f.write(html_content)
         temp_html_path = f.name
 
-    output_path = os.path.abspath(f'{slug}.jpeg')
+    if not output_path:
+        output_path = os.path.abspath(f'{slug}.jpeg')
+    else:
+        output_path = os.path.abspath(output_path)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -208,16 +336,47 @@ async def render_track_async(track_name: str) -> str:
 
 
 def main():
-    if len(sys.argv) < 2:
-        print('Usage: python3 render_rfactor_track.py <track_name>')
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description='Render or interactively align rFactor track on Google Satellite imagery'
+    )
+    parser.add_argument('track', help='Track name / slug (e.g. PFI, fulbeck)')
+    parser.add_argument('--no-extract', action='store_true', help='Skip re-processing AIW file')
+    parser.add_argument(
+        '--out',
+        default=None,
+        help='Output file path (.html for interactive tuner, .jpeg/.png for screenshot)'
+    )
+    parser.add_argument(
+        '--screenshot',
+        action='store_true',
+        help='Capture headless Playwright screenshot instead of opening interactive tuner'
+    )
+    args = parser.parse_args()
 
-    track_input = sys.argv[1]
-    try:
-        asyncio.run(render_track_async(track_input))
-    except Exception as e:
-        print(f'Error: {e}')
-        raise
+    is_screenshot = args.screenshot or (
+        args.out and any(args.out.lower().endswith(ext) for ext in ('.jpg', '.jpeg', '.png'))
+    )
+
+    if is_screenshot:
+        try:
+            asyncio.run(render_track_async(
+                track_name=args.track,
+                skip_extract=args.no_extract,
+                output_path=args.out
+            ))
+        except Exception as e:
+            print(f'Error: {e}')
+            raise
+    else:
+        try:
+            launch_interactive_tuner(
+                track_name=args.track,
+                skip_extract=args.no_extract,
+                output_path=args.out
+            )
+        except Exception as e:
+            print(f'Error: {e}')
+            raise
 
 
 if __name__ == '__main__':

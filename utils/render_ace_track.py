@@ -211,10 +211,11 @@ def invert_geojson_to_cartesian(
 
 def generate_tuner_html(
     track_slug: str,
-    origin: assetto_corsa.AssettoCorsaTrackOrigin,
+    origin: track_data.TrackOrigin,
     features: list[dict],
     m_per_deg_lat: float,
-    m_per_deg_lon: float
+    m_per_deg_lon: float,
+    sim_name: str = 'ACE'
 ) -> str:
     """
     Builds the interactive Leaflet HTML tuning application.
@@ -227,7 +228,7 @@ def generate_tuner_html(
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ACE Track Alignment: __TRACK_SLUG__</title>
+    <title>__SIM_NAME__ Track Alignment: __TRACK_SLUG__</title>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <style>
@@ -497,7 +498,7 @@ def generate_tuner_html(
     <div id="tuner-panel">
         <div id="panel-header">
             <div>
-                <h2>🏁 ACE Alignment: __TRACK_SLUG__</h2>
+                <h2>🏁 __SIM_NAME__ Alignment: __TRACK_SLUG__</h2>
                 <div class="subtitle">Origin: __ORIGIN_LAT__, __ORIGIN_LON__ (Heading: __ORIGIN_HEADING__°)</div>
             </div>
             <div class="header-actions">
@@ -972,7 +973,8 @@ def generate_tuner_html(
     if has_tarmac:
         extra_checkboxes += '<label class="layer-item"><input type="checkbox" id="chk-tarmac" checked /><span class="swatch" style="background:#00f0ff;"></span> Tarmac Meshes</label>\n'
 
-    html = template.replace('__TRACK_SLUG__', track_slug)
+    html = template.replace('__SIM_NAME__', sim_name)
+    html = html.replace('__TRACK_SLUG__', track_slug)
     html = html.replace('__ORIGIN_LAT__', f"{origin.lat:.6f}")
     html = html.replace('__ORIGIN_LON__', f"{origin.lon:.6f}")
     html = html.replace('__ORIGIN_HEADING__', f"{origin.heading:.2f}")

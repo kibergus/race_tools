@@ -66,7 +66,7 @@ TRACK_ORIGINS: dict[str, RFactorTrackOrigin] = {
         track_data.Correction(north_m=-70, east_m=-65, angle_deg=0)),
     'PFI': RFactorTrackOrigin(
         53.038403944190826, -0.6612882809870662,
-        track_data.Correction(north_m=-5, east_m=27, angle_deg=-0.5)),
+        track_data.Correction(north_m=-2.90, east_m=27.10, angle_deg=-0.80)),
     'Red Lodge': RFactorTrackOrigin(
         52.295, 0.478,
         track_data.Correction(north_m=62, east_m=-14, angle_deg=-2.0)),
